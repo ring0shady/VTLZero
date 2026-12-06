@@ -29,12 +29,17 @@
  * Requires: Windows SDK, elevation (admin), no kernel driver
  */
 
-#define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* AF_INET for GetExtendedTcpTable without pulling in winsock2.h */
+#ifndef AF_INET
+#define AF_INET 2
+#endif
 
 #include "ntapi.h"
 #include "output.h"

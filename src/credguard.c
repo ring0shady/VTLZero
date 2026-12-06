@@ -2541,7 +2541,7 @@ static void cg_phase7_immune_paths(CG_ANALYSIS_STATE* s)
     printf("\n");
     PRINT_DETAIL("SAM Database:");
     PRINT_DETAIL("  Local account NTLM hashes stored in SAM registry hive");
-    PRINT_DETAIL("  Path: HKLM\\SAM (backed by %SystemRoot%\\System32\\config\\SAM)");
+    PRINT_DETAIL("  Path: HKLM\\SAM (backed by %%SystemRoot%%\\System32\\config\\SAM)");
     PRINT_DETAIL("  Encrypted with SYSKEY (boot key from SYSTEM hive)");
     PRINT_DETAIL("  CG does not protect local accounts at all");
     printf("\n");

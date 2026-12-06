@@ -2429,27 +2429,30 @@ static void tl_phase5_assessment(TL_ANALYSIS_STATE* s)
      */
     PRINT_SECTION("IUM Security Properties Summary");
 
-    PRINT_LABEL("  IUM Trustlets Active:",
-                s->process_count > 0
-                    ? CLR_GREEN "Yes (%d processes)" CLR_RESET
-                    : CLR_DIM "No" CLR_RESET,
-                s->process_count);
+    if (s->process_count > 0) {
+        PRINT_LABEL("  IUM Trustlets Active:",
+                    CLR_GREEN "Yes (%d processes)" CLR_RESET,
+                    s->process_count);
+    } else {
+        PRINT_LABEL("  IUM Trustlets Active:", "%s",
+                    CLR_DIM "No" CLR_RESET);
+    }
 
-    PRINT_LABEL("  Test Signing:",
+    PRINT_LABEL("  Test Signing:", "%s",
                 s->ci_queried
                     ? (s->test_signing
                        ? CLR_RED "ENABLED (attacker path)" CLR_RESET
                        : CLR_GREEN "Disabled" CLR_RESET)
                     : CLR_DIM "Unknown" CLR_RESET);
 
-    PRINT_LABEL("  HVCI IUM Enforcement:",
+    PRINT_LABEL("  HVCI IUM Enforcement:", "%s",
                 s->ci_queried
                     ? (s->hvci_ium_enabled
                        ? CLR_GREEN "Enabled" CLR_RESET
                        : CLR_YELLOW "Not enabled" CLR_RESET)
                     : CLR_DIM "Unknown" CLR_RESET);
 
-    PRINT_LABEL("  Debug Mode:",
+    PRINT_LABEL("  Debug Mode:", "%s",
                 s->ci_queried
                     ? (s->debug_mode
                        ? CLR_RED "Enabled" CLR_RESET
@@ -2466,7 +2469,7 @@ static void tl_phase5_assessment(TL_ANALYSIS_STATE* s)
             }
         }
 
-        PRINT_LABEL("  Credential Guard:",
+        PRINT_LABEL("  Credential Guard:", "%s",
                     cg_active
                         ? CLR_GREEN "Active (LsaIso.exe running)" CLR_RESET
                         : CLR_RED "Not active" CLR_RESET);
