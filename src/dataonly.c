@@ -144,6 +144,9 @@ typedef struct _DO_MITIGATION_STATE {
     BOOL    cpu_vtrp_capable;       /* CPU gen supports VT-rp */
     BOOL    vtrp_active;            /* VT-rp / HLAT in use by hypervisor */
 
+    /* KDP Pool (Windows 26H2+) */
+    BOOL    kdp_pool_active;        /* KDP Pool (.KDPRO section) SLAT-enforced */
+
     /* OS version context */
     DWORD   build_number;           /* Windows build number */
     DWORD   major_version;          /* OS major version */
@@ -173,7 +176,12 @@ typedef enum _DO_TECHNIQUE_ID {
     DO_TECH_OBJTYPE_CALLBACK    = 5,
     DO_TECH_PPL_CLEARING        = 6,
     DO_TECH_WDIGEST_BYPASS      = 7,
-    DO_TECH_MAX                 = 8
+    DO_TECH_LAZARUS_FUDMODULE   = 8,    /* Lazarus FudModule v3.0 (2024) */
+    DO_TECH_EPROCESS_UNLINK     = 9,    /* Outflank PatchGuard Peekaboo (2026) */
+    DO_TECH_SECI_KVC            = 10,   /* KVC/WESMAR SeCiCallbacks DSE (2026) */
+    DO_TECH_SSDT_DATAONLY       = 11,   /* EuskalHack 2026 SSDT Data-Only */
+    DO_TECH_PREVMODE_KTHREAD    = 12,   /* PreviousMode KTHREAD modification */
+    DO_TECH_MAX                 = 13
 } DO_TECHNIQUE_ID;
 
 /* Mitigation compatibility rating */
@@ -265,7 +273,7 @@ typedef struct _DO_CODEXEC_TECHNIQUE {
 } DO_CODEXEC_TECHNIQUE;
 
 /* Number of HVCI-compatible code execution techniques */
-#define DO_CODEXEC_COUNT 4
+#define DO_CODEXEC_COUNT 7
 
 /* ================================================================
  * KNOWN BYOVD DRIVERS WITH PRIMITIVES
@@ -304,6 +312,7 @@ static void do_detect_cet(DO_MITIGATION_STATE *state);
 static void do_detect_vtrp(DO_MITIGATION_STATE *state);
 static void do_detect_os_version(DO_MITIGATION_STATE *state);
 static void do_detect_additional(DO_MITIGATION_STATE *state);
+static void do_detect_kdp_pool(DO_MITIGATION_STATE *state);
 
 /* Catalog initialization */
 static void do_init_techniques(DO_TECHNIQUE *techs);
@@ -528,6 +537,34 @@ static void do_detect_cet(DO_MITIGATION_STATE *state)
     /*
      * Windows 11 24H2 (build 26100+) further expanded kCET to
      * cover more kernel components. Note the enforcement difference.
+     *
+     * CRITICAL NOTE (2025-2026 research):
+     *
+     * kCET is DEFAULT OFF on most systems. It requires:
+     *   - Intel 11th gen+ or AMD Zen 3+ CPU with CET_SS
+     *   - Windows 11 22H2+ (build 22621+)
+     *   - HVCI enabled and enforcing
+     *   - Hardware that correctly implements CET MSRs
+     *
+     * Even when kCET IS enforced, 2025-2026 research has shown
+     * multiple bypass paths:
+     *
+     * 1. KeyJumper (Slowerzs 2025): longjmp is a valid kCFG call
+     *    target. Its internal helper jumps to saved RIP via JMP
+     *    (not RET), so the shadow stack is never consulted.
+     *    kCET checks return addresses but NOT where they were
+     *    originally pushed (the shadow stack gap).
+     *    Ref: https://github.com/Slowerzs/KeyJumper
+     *
+     * 2. SSDT Hijack (V-i-x-x 2025, Sacco 2026): KiServiceTable
+     *    entries are 32-bit data offsets, not indirect call targets.
+     *    Modifying them does not violate kCFG (not a function pointer)
+     *    or kCET (no return address overwrite). The syscall dispatcher
+     *    uses its normal return path.
+     *
+     * 3. Pure data-only attacks (token theft, DKOM, etc.) never
+     *    execute RET instructions and never modify code, so kCET
+     *    is entirely irrelevant to them.
      */
 }
 
@@ -658,6 +695,49 @@ static void do_detect_additional(DO_MITIGATION_STATE *state)
 }
 
 /*
+ * do_detect_kdp_pool
+ *
+ * Detects KDP Pool (.KDPRO section) on Windows 26H2+.
+ *
+ * Windows 26H2 introduces a new .KDPRO section (0x2000 bytes) that is
+ * marked read-only via SLAT (Second Level Address Translation) enforcement.
+ * This protects critical kernel data: SIDs, privilege values, and default
+ * ACLs from data-only modification. However, tokens and dynamically
+ * allocated security descriptors remain UNPROTECTED.
+ *
+ * Detection: build number >= 27xxx (26H2 expected build range).
+ */
+static void do_detect_kdp_pool(DO_MITIGATION_STATE *state)
+{
+    state->kdp_pool_active = FALSE;
+
+    /*
+     * KDP Pool is introduced in Windows 26H2 (expected build >= 27000).
+     * The .KDPRO section is a 0x2000-byte region in ntoskrnl that the
+     * hypervisor marks read-only via EPT/SLAT permissions. Any write
+     * attempt from VTL0 ring-0 triggers a SLAT violation.
+     *
+     * What KDP Pool protects:
+     *   - Well-known SID structures (SeExports SIDs)
+     *   - Privilege LUID values (SeAssignPrimaryTokenPrivilege, etc.)
+     *   - Default security descriptor ACLs
+     *
+     * What KDP Pool does NOT protect:
+     *   - TOKEN objects in paged/nonpaged pool (token theft still works)
+     *   - Dynamically allocated security descriptors
+     *   - EPROCESS.Token pointer itself
+     *   - Callback arrays, ETW structures, minifilter lists
+     *
+     * Therefore: KDP Pool hardens some data but does NOT block the
+     * core data-only attack catalog. Token theft, callback DKOM,
+     * ETW blinding, etc. remain fully viable.
+     */
+    if (state->hvci_enabled && state->build_number >= 27000) {
+        state->kdp_pool_active = TRUE;
+    }
+}
+
+/*
  * do_check_elevation
  *
  * Returns TRUE if the current process is running elevated (admin).
@@ -697,6 +777,7 @@ static void do_phase1_mitigations(DO_MITIGATION_STATE *state)
     do_detect_kcfg(state);
     do_detect_cet(state);
     do_detect_vtrp(state);
+    do_detect_kdp_pool(state);
     do_detect_additional(state);
 
     /* --- Display Results --- */
@@ -773,6 +854,12 @@ static void do_phase1_mitigations(DO_MITIGATION_STATE *state)
         PRINT_DETAIL("Shadow stacks protect kernel return addresses");
         PRINT_DETAIL("ROP chains on kernel stacks will trigger #CP exceptions");
         PRINT_DETAIL("Data-only attacks remain fully viable (no ROP needed)");
+        PRINT_WARN("HOWEVER: kCET can be bypassed (2025-2026 research):");
+        PRINT_DETAIL("  KeyJumper (Slowerzs 2025): longjmp JOP bypasses shadow stack");
+        PRINT_DETAIL("    longjmp = valid kCFG target, helper JMPs not RETs");
+        PRINT_DETAIL("    Shadow stack gap: checks returns, NOT where pushed");
+        PRINT_DETAIL("  SSDT Hijack: 32-bit data offsets, not code pointers");
+        PRINT_DETAIL("    No RET overwrite = no kCET violation");
     } else {
         PRINT_BAD("kCET is NOT enforced");
         if (!state->cpu_cet_ss) {
@@ -782,6 +869,9 @@ static void do_phase1_mitigations(DO_MITIGATION_STATE *state)
         } else if (!state->hvci_enabled) {
             PRINT_DETAIL("kCET requires HVCI to be enabled");
         }
+        PRINT_WARN("kCET is DEFAULT OFF on most deployments (2026 status)");
+        PRINT_DETAIL("Even when available, most enterprise systems run without it");
+        PRINT_DETAIL("ROP chains, JOP chains, and SSDT manipulation all viable");
     }
 
     PRINT_SECTION("VT-rp / HLAT (Redirect Protection)");
@@ -806,6 +896,25 @@ static void do_phase1_mitigations(DO_MITIGATION_STATE *state)
         }
     }
 
+    PRINT_SECTION("KDP Pool (Kernel Data Protection Pool)");
+
+    if (state->kdp_pool_active) {
+        PRINT_OK("KDP Pool appears ACTIVE (Windows 26H2+)");
+        PRINT_DETAIL(".KDPRO section (0x2000 bytes) is SLAT-enforced read-only");
+        PRINT_DETAIL("Protected: Well-known SIDs, privilege LUIDs, default ACLs");
+        PRINT_DETAIL("NOT protected: TOKEN objects, EPROCESS.Token, callback arrays,");
+        PRINT_DETAIL("  ETW structures, minifilter lists, security descriptors in pool");
+        PRINT_WARN("Impact: Hardens some kernel data, but core data-only attacks");
+        PRINT_DETAIL("  (token theft, DKOM, ETW blinding) remain fully viable");
+    } else {
+        PRINT_INFO("KDP Pool: Not active");
+        if (state->build_number < 27000) {
+            PRINT_DETAIL("Requires Windows 26H2 or later (build 27000+)");
+        } else if (!state->hvci_enabled) {
+            PRINT_DETAIL("KDP Pool requires HVCI/VBS to enforce SLAT permissions");
+        }
+    }
+
     PRINT_SECTION("Additional Security State");
 
     PRINT_LABEL("Secure Boot:", "%s",
@@ -827,24 +936,25 @@ static void do_phase1_mitigations(DO_MITIGATION_STATE *state)
         if (state->kcfg_enabled)  score += 1;
         if (state->kcet_enforced) score += 2;
         if (state->vtrp_active)   score += 2;
+        if (state->kdp_pool_active) score += 1;
         if (state->secure_boot)   score += 1;
         if (state->test_signing)  score -= 2;
         if (state->debug_mode)    score -= 2;
 
-        if (score >= 8) {
-            PRINT_OK("Mitigation Posture: HARDENED (%d/9)", score);
+        if (score >= 9) {
+            PRINT_OK("Mitigation Posture: HARDENED (%d/10)", score);
             PRINT_DETAIL("All major kernel mitigations active");
             PRINT_DETAIL("Data-only attacks are the ONLY viable kernel attack class");
         } else if (score >= 5) {
-            PRINT_WARN("Mitigation Posture: MODERATE (%d/9)", score);
+            PRINT_WARN("Mitigation Posture: MODERATE (%d/10)", score);
             PRINT_DETAIL("Core mitigations present but gaps exist");
             PRINT_DETAIL("Data-only and some code-reuse attacks may work");
         } else if (score >= 2) {
-            PRINT_WARN("Mitigation Posture: WEAK (%d/9)", score);
+            PRINT_WARN("Mitigation Posture: WEAK (%d/10)", score);
             PRINT_DETAIL("Significant mitigation gaps");
             PRINT_DETAIL("Broader attack surface beyond data-only techniques");
         } else {
-            PRINT_BAD("Mitigation Posture: MINIMAL (%d/9)", score);
+            PRINT_BAD("Mitigation Posture: MINIMAL (%d/10)", score);
             PRINT_DETAIL("Few or no kernel mitigations active");
             PRINT_DETAIL("Direct code injection attacks are likely viable");
         }
@@ -1141,6 +1251,243 @@ static void do_init_techniques(DO_TECHNIQUE *techs)
         "EtwTi memory write events on LSASS";
     techs[DO_TECH_WDIGEST_BYPASS].edr_impact        = DO_EDR_LOW;
     techs[DO_TECH_WDIGEST_BYPASS].min_build         = 0;
+
+    /* ---- 9. Lazarus FudModule v3.0 Data-Only Rootkit (2024) ---- */
+    techs[DO_TECH_LAZARUS_FUDMODULE].id               = DO_TECH_LAZARUS_FUDMODULE;
+    techs[DO_TECH_LAZARUS_FUDMODULE].name             =
+        "Lazarus FudModule v3.0 (Full Callback Disabling)";
+    techs[DO_TECH_LAZARUS_FUDMODULE].short_name       = "FudModule3";
+    techs[DO_TECH_LAZARUS_FUDMODULE].description      =
+        "Third generation of the Lazarus APT group's FudModule rootkit, "
+        "first observed exploiting CVE-2024-38193 (AFD.sys zero-day) "
+        "for initial kernel access. Implements a comprehensive data-only "
+        "rootkit that disables ALL kernel callback types (process, thread, "
+        "image load, registry, object, filesystem minifilter) without "
+        "patching any code. Operates entirely under HVCI by modifying "
+        "callback registration data structures. Represents the most "
+        "complete real-world data-only rootkit observed in the wild.";
+    techs[DO_TECH_LAZARUS_FUDMODULE].mechanism        =
+        "1. Exploit CVE-2024-38193 (AFD.sys) for arbitrary kernel R/W\n"
+        "        2. Disable process/thread/image notification callbacks\n"
+        "        3. Disable registry callbacks (CmRegisterCallback entries)\n"
+        "        4. Disable object callbacks (ObRegisterCallbacks entries)\n"
+        "        5. Disable minifilter instances (fltmgr DKOM)\n"
+        "        6. Disable ETW providers (Threat Intelligence, Audit)\n"
+        "        7. Modify KTHREAD.PreviousMode for syscall filter bypass\n"
+        "        8. All modifications are pure data, no code patching";
+    techs[DO_TECH_LAZARUS_FUDMODULE].target_structure =
+        "PspCreateProcessNotifyRoutine[], PspCreateThreadNotifyRoutine[], "
+        "PspLoadImageNotifyRoutine[], CmCallbackListHead, "
+        "_OBJECT_TYPE.CallbackList, FLT_INSTANCE lists, "
+        "_ETW_GUID_ENTRY.ProviderEnableInfo, KTHREAD.PreviousMode";
+    techs[DO_TECH_LAZARUS_FUDMODULE].compat_hvci      = DO_COMPAT_YES;
+    techs[DO_TECH_LAZARUS_FUDMODULE].compat_kcfg      = DO_COMPAT_YES;
+    techs[DO_TECH_LAZARUS_FUDMODULE].compat_kcet      = DO_COMPAT_YES;
+    techs[DO_TECH_LAZARUS_FUDMODULE].compat_vtrp      = DO_COMPAT_YES;
+    techs[DO_TECH_LAZARUS_FUDMODULE].required_primitives =
+        DO_PRIM_ARB_RW | DO_PRIM_OFFSET_KNOWLEDGE;
+    techs[DO_TECH_LAZARUS_FUDMODULE].primitive_detail  =
+        "Arbitrary kernel R/W obtained via AFD.sys zero-day "
+        "(CVE-2024-38193). Requires comprehensive offset knowledge for "
+        "all callback array/list structures across ntoskrnl, fltmgr, "
+        "and ci.dll. The exploit chain was observed in the wild targeting "
+        "systems with HVCI enabled.";
+    techs[DO_TECH_LAZARUS_FUDMODULE].detection_method  =
+        "Comprehensive callback integrity monitoring, AFD.sys exploit "
+        "signatures, behavioral analysis of mass callback disabling "
+        "pattern, canary callback registration, PreviousMode monitoring "
+        "on user-mode threads";
+    techs[DO_TECH_LAZARUS_FUDMODULE].edr_impact        = DO_EDR_CRITICAL;
+    techs[DO_TECH_LAZARUS_FUDMODULE].min_build         = 0;
+
+    /* ---- 10. Outflank PatchGuard Peekaboo: EPROCESS Unlinking (2026) ---- */
+    techs[DO_TECH_EPROCESS_UNLINK].id               = DO_TECH_EPROCESS_UNLINK;
+    techs[DO_TECH_EPROCESS_UNLINK].name             =
+        "EPROCESS Unlinking (PatchGuard Peekaboo)";
+    techs[DO_TECH_EPROCESS_UNLINK].short_name       = "Peekaboo";
+    techs[DO_TECH_EPROCESS_UNLINK].description      =
+        "Outflank research (Jan 2026) demonstrating microsecond-window "
+        "EPROCESS unlinking for process hiding. Key insight: PatchGuard "
+        "does NOT monitor function pointers in kernel data sections or "
+        "heap allocations. IDT is marked read-only through EPT (hook "
+        "impossible from VTL0). The technique unlinks the target process "
+        "from the EPROCESS ActiveProcessLinks doubly-linked list, "
+        "immediately repairs the gap before the next PatchGuard check "
+        "cycle, and uses kernel data section pointers for persistence. "
+        "Conclusion: data manipulation is the only viable path.";
+    techs[DO_TECH_EPROCESS_UNLINK].mechanism        =
+        "1. Locate target EPROCESS via ActiveProcessLinks traversal\n"
+        "        2. Save Flink/Blink of target's LIST_ENTRY\n"
+        "        3. Unlink: target->Flink->Blink = target->Blink,\n"
+        "                   target->Blink->Flink = target->Flink\n"
+        "        4. Process is now hidden from NtQuerySystemInformation\n"
+        "        5. Repair window: relink within microseconds to avoid\n"
+        "           PatchGuard detection of list inconsistency\n"
+        "        6. Use data section function pointers (not monitored\n"
+        "           by PatchGuard) for re-triggering the unlink";
+    techs[DO_TECH_EPROCESS_UNLINK].target_structure =
+        "EPROCESS.ActiveProcessLinks (LIST_ENTRY, doubly-linked list), "
+        "kernel .data section function pointers (not PatchGuard-monitored), "
+        "heap-allocated callback structures";
+    techs[DO_TECH_EPROCESS_UNLINK].compat_hvci      = DO_COMPAT_YES;
+    techs[DO_TECH_EPROCESS_UNLINK].compat_kcfg      = DO_COMPAT_YES;
+    techs[DO_TECH_EPROCESS_UNLINK].compat_kcet      = DO_COMPAT_YES;
+    techs[DO_TECH_EPROCESS_UNLINK].compat_vtrp      = DO_COMPAT_YES;
+    techs[DO_TECH_EPROCESS_UNLINK].required_primitives =
+        DO_PRIM_ARB_RW | DO_PRIM_OFFSET_KNOWLEDGE;
+    techs[DO_TECH_EPROCESS_UNLINK].primitive_detail  =
+        "Arbitrary kernel R/W to traverse and modify ActiveProcessLinks. "
+        "Timing-critical: unlink-relink window must be < PatchGuard "
+        "check interval. Requires EPROCESS offset knowledge and ability "
+        "to schedule precise re-link operations.";
+    techs[DO_TECH_EPROCESS_UNLINK].detection_method  =
+        "Cross-reference process lists (ActiveProcessLinks vs. handle "
+        "table vs. CSRSS process list vs. PspCidTable), PatchGuard "
+        "EPROCESS list validation (if check runs during unlink window), "
+        "hypervisor-level EPROCESS monitoring";
+    techs[DO_TECH_EPROCESS_UNLINK].edr_impact        = DO_EDR_MEDIUM;
+    techs[DO_TECH_EPROCESS_UNLINK].min_build         = 0;
+
+    /* ---- 11. KVC/WESMAR SeCiCallbacks DSE Bypass (2026) ---- */
+    techs[DO_TECH_SECI_KVC].id               = DO_TECH_SECI_KVC;
+    techs[DO_TECH_SECI_KVC].name             =
+        "SeCiCallbacks Advanced DSE Bypass (KVC 2026)";
+    techs[DO_TECH_SECI_KVC].short_name       = "KVC-DSE";
+    techs[DO_TECH_SECI_KVC].description      =
+        "Advanced Driver Signature Enforcement bypass with three distinct "
+        "modes, published by KVC/WESMAR (2026, 351+ GitHub stars). "
+        "Critical finding: SeCiCallbacks is NOT protected by KDP, confirmed "
+        "working on Windows 11 24H2 and 25H2. Mode 1: direct g_CiOptions "
+        "patch (classic). Mode 2: SeCiCallbacks function pointer redirection "
+        "via ZwFlushInstructionCache as PatchGuard-safe trigger. Mode 3: "
+        "skci.dll rename + reboot (BootBypass) for persistent DSE disable. "
+        "The BootBypass variant runs as a native subsystem application to "
+        "patch CI before Windows Defender loads, enabling unsigned driver "
+        "loading during the boot process.";
+    techs[DO_TECH_SECI_KVC].mechanism        =
+        "Mode 1 (CiOptions): Patch g_CiOptions to disable enforcement\n"
+        "        Mode 2 (Callback Redirect): Redirect SeCiCallbacks via\n"
+        "          ZwFlushInstructionCache (PatchGuard-safe method),\n"
+        "          pointer swap to function returning STATUS_SUCCESS\n"
+        "        Mode 3 (BootBypass): Native subsystem app that runs\n"
+        "          before Defender, renames skci.dll to disable kernel\n"
+        "          CI, loads unsigned driver, restores skci.dll, reboots\n"
+        "        All modes: SeCiCallbacks NOT protected by KDP";
+    techs[DO_TECH_SECI_KVC].target_structure =
+        "ci!g_CiOptions, ntoskrnl!SeCiCallbacks function pointer table, "
+        "skci.dll (Secure Kernel Code Integrity) file on disk";
+    techs[DO_TECH_SECI_KVC].compat_hvci      = DO_COMPAT_YES;
+    techs[DO_TECH_SECI_KVC].compat_kcfg      = DO_COMPAT_PARTIAL;
+    techs[DO_TECH_SECI_KVC].compat_kcet      = DO_COMPAT_YES;
+    techs[DO_TECH_SECI_KVC].compat_vtrp      = DO_COMPAT_YES;
+    techs[DO_TECH_SECI_KVC].required_primitives =
+        DO_PRIM_ARB_RW | DO_PRIM_OFFSET_KNOWLEDGE;
+    techs[DO_TECH_SECI_KVC].primitive_detail  =
+        "Mode 1-2: Arbitrary kernel R/W to patch ci.dll data sections. "
+        "kCFG is PARTIAL: callback redirect pointer must be a valid CFG "
+        "target. Mode 3 (BootBypass): requires admin + reboot, but no "
+        "kernel R/W needed (operates at filesystem level before boot). "
+        "Ref: https://github.com/wesmar/kvc";
+    techs[DO_TECH_SECI_KVC].detection_method  =
+        "g_CiOptions value monitoring, SeCiCallbacks integrity checks, "
+        "skci.dll file integrity monitoring, boot-time CI initialization "
+        "auditing, Secure Boot attestation logs";
+    techs[DO_TECH_SECI_KVC].edr_impact        = DO_EDR_MEDIUM;
+    techs[DO_TECH_SECI_KVC].min_build         = 0;
+
+    /* ---- 12. EuskalHack 2026 SSDT/Shadow SSDT Data-Only ---- */
+    techs[DO_TECH_SSDT_DATAONLY].id               = DO_TECH_SSDT_DATAONLY;
+    techs[DO_TECH_SSDT_DATAONLY].name             =
+        "SSDT/Shadow SSDT Data-Only Attack (EuskalHack 2026)";
+    techs[DO_TECH_SSDT_DATAONLY].short_name       = "SSDT-DO";
+    techs[DO_TECH_SSDT_DATAONLY].description      =
+        "Live-demonstrated at EuskalHack Security Congress 2026 by Juan "
+        "Sacco, achieving SYSTEM privileges on a fully updated Windows 11 "
+        "system with VBS, HVCI, and kCET all enabled. Combines native "
+        "SSDT (KiServiceTable) hijack with Shadow SSDT "
+        "(W32pServiceTable/win32k) hijack and token manipulation. The "
+        "technique overwrites SSDT offset entries (not function pointers) "
+        "to redirect syscalls to existing kernel functions, then performs "
+        "token manipulation for privilege escalation. Key principle: "
+        "'No new kernel code, No ROP stack, Data mutation only.' Also "
+        "presented as a workshop at Hack.lu 2026.";
+    techs[DO_TECH_SSDT_DATAONLY].mechanism        =
+        "1. Locate KiServiceTable (SSDT) base in ntoskrnl\n"
+        "        2. Overwrite SSDT offset entry for target syscall number\n"
+        "           (offsets are 32-bit relative values, not pointers)\n"
+        "        3. Redirect syscall to existing kernel function (e.g.,\n"
+        "           one that modifies token or returns controlled data)\n"
+        "        4. Optionally hijack W32pServiceTable (Shadow SSDT) for\n"
+        "           win32k syscall redirection\n"
+        "        5. Perform token manipulation via hijacked syscall path\n"
+        "        6. Restore SSDT entries after escalation to avoid detection";
+    techs[DO_TECH_SSDT_DATAONLY].target_structure =
+        "ntoskrnl!KiServiceTable (SSDT offset array), "
+        "win32k!W32pServiceTable (Shadow SSDT), "
+        "EPROCESS.Token (for privilege escalation post-redirect)";
+    techs[DO_TECH_SSDT_DATAONLY].compat_hvci      = DO_COMPAT_YES;
+    techs[DO_TECH_SSDT_DATAONLY].compat_kcfg      = DO_COMPAT_YES;
+    techs[DO_TECH_SSDT_DATAONLY].compat_kcet      = DO_COMPAT_YES;
+    techs[DO_TECH_SSDT_DATAONLY].compat_vtrp      = DO_COMPAT_YES;
+    techs[DO_TECH_SSDT_DATAONLY].required_primitives =
+        DO_PRIM_ARB_RW | DO_PRIM_OFFSET_KNOWLEDGE;
+    techs[DO_TECH_SSDT_DATAONLY].primitive_detail  =
+        "Arbitrary kernel R/W to read and modify SSDT offset entries. "
+        "SSDT entries are 32-bit offsets (not full pointers), so kCFG "
+        "bitmap validation does not apply. No return address overwrite "
+        "means no kCET violation. Requires ntoskrnl base, KiServiceTable "
+        "offset, and knowledge of target syscall numbers. "
+        "Ref: https://euskalhack.org/securitycongress2026/";
+    techs[DO_TECH_SSDT_DATAONLY].detection_method  =
+        "SSDT integrity monitoring (hash of KiServiceTable contents), "
+        "PatchGuard SSDT checks, syscall number to function address "
+        "validation, behavioral monitoring for unexpected syscall targets";
+    techs[DO_TECH_SSDT_DATAONLY].edr_impact        = DO_EDR_HIGH;
+    techs[DO_TECH_SSDT_DATAONLY].min_build         = 0;
+
+    /* ---- 13. PreviousMode KTHREAD Modification ---- */
+    techs[DO_TECH_PREVMODE_KTHREAD].id               = DO_TECH_PREVMODE_KTHREAD;
+    techs[DO_TECH_PREVMODE_KTHREAD].name             =
+        "PreviousMode KTHREAD Modification (Syscall Filter Bypass)";
+    techs[DO_TECH_PREVMODE_KTHREAD].short_name       = "PrevMode";
+    techs[DO_TECH_PREVMODE_KTHREAD].description      =
+        "Modifies the KTHREAD.PreviousMode field from UserMode (1) to "
+        "KernelMode (0) for a user-mode thread. When PreviousMode is "
+        "KernelMode, the kernel skips parameter validation and access "
+        "checks on syscall arguments, allowing a user-mode process to "
+        "pass kernel-mode addresses to syscalls like NtReadVirtualMemory "
+        "and NtWriteVirtualMemory. Used by Lazarus FudModule and other "
+        "rootkits to bootstrap arbitrary kernel R/W from a limited "
+        "initial primitive. Single byte modification.";
+    techs[DO_TECH_PREVMODE_KTHREAD].mechanism        =
+        "1. Locate current thread's KTHREAD structure in kernel memory\n"
+        "        2. Find KTHREAD.PreviousMode offset for running build\n"
+        "        3. Write 0x00 (KernelMode) to KTHREAD.PreviousMode\n"
+        "        4. User-mode syscalls now bypass ProbeForRead/Write checks\n"
+        "        5. NtReadVirtualMemory/NtWriteVirtualMemory can access\n"
+        "           kernel addresses directly from user-mode\n"
+        "        6. Bootstraps full arbitrary kernel R/W primitive";
+    techs[DO_TECH_PREVMODE_KTHREAD].target_structure =
+        "KTHREAD.PreviousMode (+0x232 on 22H2, single byte), "
+        "ETHREAD (extends KTHREAD)";
+    techs[DO_TECH_PREVMODE_KTHREAD].compat_hvci      = DO_COMPAT_YES;
+    techs[DO_TECH_PREVMODE_KTHREAD].compat_kcfg      = DO_COMPAT_YES;
+    techs[DO_TECH_PREVMODE_KTHREAD].compat_kcet      = DO_COMPAT_YES;
+    techs[DO_TECH_PREVMODE_KTHREAD].compat_vtrp      = DO_COMPAT_YES;
+    techs[DO_TECH_PREVMODE_KTHREAD].required_primitives =
+        DO_PRIM_ARB_WRITE | DO_PRIM_OFFSET_KNOWLEDGE;
+    techs[DO_TECH_PREVMODE_KTHREAD].primitive_detail  =
+        "Only a single byte write to KTHREAD.PreviousMode is needed. "
+        "Even a constrained write primitive (write-what-where with "
+        "limited control) may suffice. Once set, the thread gains "
+        "kernel-mode syscall access, bootstrapping full arb R/W.";
+    techs[DO_TECH_PREVMODE_KTHREAD].detection_method  =
+        "KTHREAD.PreviousMode monitoring for user-mode threads, "
+        "behavioral detection of user-mode threads accessing kernel "
+        "addresses via Nt*VirtualMemory, EtwTi events on suspicious "
+        "PreviousMode transitions";
+    techs[DO_TECH_PREVMODE_KTHREAD].edr_impact        = DO_EDR_LOW;
+    techs[DO_TECH_PREVMODE_KTHREAD].min_build         = 0;
 }
 
 /*
@@ -1210,6 +1557,57 @@ static DO_FEASIBILITY do_assess_feasibility(const DO_TECHNIQUE *tech,
         return DO_FEASIBLE_YES;
     }
 
+    /* Lazarus FudModule: always feasible with arb R/W, real-world proven */
+    if (tech->id == DO_TECH_LAZARUS_FUDMODULE) {
+        *reason = "Proven in the wild (Lazarus APT, 2024). Pure data-only "
+                  "rootkit working under HVCI. All callback types disabled "
+                  "without code patching. Requires comprehensive offset "
+                  "knowledge but technique is well-documented.";
+        return DO_FEASIBLE_YES;
+    }
+
+    /* EPROCESS Unlinking: feasible but timing-sensitive */
+    if (tech->id == DO_TECH_EPROCESS_UNLINK) {
+        *reason = "Data-only EPROCESS unlinking bypasses all code integrity "
+                  "mitigations. Timing-sensitive: unlink-relink window must "
+                  "avoid PatchGuard check cycle. PatchGuard does NOT monitor "
+                  "data section function pointers or heap allocations "
+                  "(Outflank Peekaboo, 2026).";
+        return DO_FEASIBLE_CONDITIONAL;
+    }
+
+    /* KVC SeCiCallbacks: enhanced version with multiple modes */
+    if (tech->id == DO_TECH_SECI_KVC) {
+        if (state->kcfg_enabled) {
+            *reason = "Mode 2 (callback redirect) requires CFG-valid target. "
+                      "Mode 3 (BootBypass) works regardless of kCFG (filesystem "
+                      "operation). SeCiCallbacks confirmed NOT KDP-protected on "
+                      "24H2/25H2. Ref: github.com/wesmar/kvc";
+            return DO_FEASIBLE_CONDITIONAL;
+        }
+        *reason = "No kCFG, all three modes viable. SeCiCallbacks NOT protected "
+                  "by KDP. BootBypass mode does not require kernel R/W at all.";
+        return DO_FEASIBLE_YES;
+    }
+
+    /* SSDT Data-Only: demonstrated on fully patched Win11 with VBS/HVCI/kCET */
+    if (tech->id == DO_TECH_SSDT_DATAONLY) {
+        *reason = "Live-demonstrated at EuskalHack 2026 on fully updated "
+                  "Win11 with VBS + HVCI + kCET enabled. SSDT entries are "
+                  "32-bit offsets (not pointers), bypassing kCFG. No return "
+                  "address overwrite, so no kCET violation. Pure data mutation.";
+        return DO_FEASIBLE_YES;
+    }
+
+    /* PreviousMode: single byte write, always feasible with write primitive */
+    if (tech->id == DO_TECH_PREVMODE_KTHREAD) {
+        *reason = "Single byte write to KTHREAD.PreviousMode. Even a "
+                  "constrained write primitive suffices. Bootstraps full "
+                  "arbitrary kernel R/W from user-mode syscalls. Used by "
+                  "Lazarus FudModule in real-world attacks.";
+        return DO_FEASIBLE_YES;
+    }
+
     /* All other data-only techniques: feasible with appropriate primitive */
     if (!state->hvci_enabled) {
         *reason = "HVCI disabled: both data-only and code modification "
@@ -1238,6 +1636,14 @@ static void do_phase2_catalog(DO_TECHNIQUE *techs, const DO_MITIGATION_STATE *st
            "    Data-only attacks manipulate kernel data structures without\n"
            "    modifying or injecting code. They bypass HVCI, kCFG, and kCET\n"
            "    because these mitigations only protect code integrity.\n"
+           CLR_RESET "\n");
+
+    printf(CLR_WARN
+           "    2024-2026 ADDITIONS: Lazarus FudModule v3.0 (APT, CVE-2024-38193),\n"
+           "    Outflank PatchGuard Peekaboo (EPROCESS unlinking), KVC/WESMAR\n"
+           "    SeCiCallbacks DSE bypass (3 modes, NOT KDP-protected), EuskalHack\n"
+           "    2026 SSDT/Shadow SSDT data-only (SYSTEM on Win11+VBS+HVCI+kCET),\n"
+           "    PreviousMode KTHREAD modification (syscall filter bypass).\n"
            CLR_RESET "\n");
 
     /* Initialize technique catalog */
@@ -1690,6 +2096,23 @@ static void do_phase3_primitives(const DO_TECHNIQUE *techs,
     PRINT_DETAIL("provide sufficient primitives (e.g., minifilter communication");
     PRINT_DETAIL("ports, WDF device interfaces).");
 
+    PRINT_SUBSECTION("Recent Zero-Day Primitives (2024-2026)");
+    PRINT_DETAIL("CVE-2024-38193 (AFD.sys): Used by Lazarus FudModule v3.0.");
+    PRINT_DETAIL("  Windows Ancillary Function Driver race condition yielding");
+    PRINT_DETAIL("  arbitrary kernel R/W. Exploited in the wild on HVCI systems.");
+    PRINT_DETAIL("CVE-2024-21338 (appid.sys): AppLocker driver IOCTL providing");
+    PRINT_DETAIL("  arbitrary kernel R/W. Exploited by Lazarus before patch.");
+    PRINT_DETAIL("Pattern: Windows built-in drivers (AFD, AppLocker, CLFS) are");
+    PRINT_DETAIL("  increasingly targeted for kernel primitives because they are");
+    PRINT_DETAIL("  not on the BYOVD blocklist and are always present.");
+
+    PRINT_SUBSECTION("PreviousMode Bootstrap Technique");
+    PRINT_DETAIL("Even a single constrained byte write to KTHREAD.PreviousMode");
+    PRINT_DETAIL("can bootstrap full arbitrary kernel R/W. Setting PreviousMode");
+    PRINT_DETAIL("to KernelMode (0) allows user-mode NtReadVirtualMemory and");
+    PRINT_DETAIL("NtWriteVirtualMemory calls to access kernel addresses directly.");
+    PRINT_DETAIL("This converts a limited write primitive into full kernel access.");
+
     (void)state; /* state used indirectly via technique feasibility */
 }
 
@@ -1820,6 +2243,131 @@ static void do_init_codexec(DO_CODEXEC_TECHNIQUE *cxt)
     cxt[3].compat_kcet  = DO_COMPAT_PARTIAL;
     cxt[3].compat_vtrp  = DO_COMPAT_YES;
     cxt[3].feasibility  = DO_FEASIBLE_CONDITIONAL;
+
+    /* ---- 5. KeyJumper JOP kCET Bypass (Slowerzs 2025, CRITICAL) ---- */
+    cxt[4].name         = "KeyJumper JOP kCET Bypass";
+    cxt[4].author       = "Slowerzs (2025)";
+    cxt[4].description  =
+        "CRITICAL kCET bypass using Jump-Oriented Programming via longjmp as "
+        "a valid kCFG call target. longjmp is whitelisted in the kernel CFG "
+        "bitmap because it is a legitimate function used by kernel exception "
+        "handling. The internal longjmp helper jumps to the saved RIP from "
+        "the jmp_buf without any CFG check on the target. Because JOP does "
+        "not use RET instructions, the shadow stack is never consulted, "
+        "completely bypassing kCET. The technique must satisfy "
+        "KeCheckStackAndTargetAddress constraints: the kernel RIP and stack "
+        "pointer must be within the current thread's stack bounds. The key "
+        "shadow stack gap: kCET checks return addresses but NOT where they "
+        "were originally pushed, allowing JOP chains that never return.";
+    cxt[4].mechanism    =
+        "1. Craft jmp_buf in writable kernel memory with controlled RIP/RSP\n"
+        "        2. Call longjmp (valid kCFG target, passes bitmap check)\n"
+        "        3. longjmp's internal helper loads saved RIP without CFG\n"
+        "           check and JMPs (not RETs) to it\n"
+        "        4. Shadow stack is NOT consulted (no RET instruction)\n"
+        "        5. KeCheckStackAndTargetAddress validates: target RIP must\n"
+        "           be in kernel text, RSP must be within thread stack bounds\n"
+        "        6. Chain: longjmp -> functional gadget -> longjmp -> ...\n"
+        "        7. Each hop uses JMP, never RET, defeating kCET entirely";
+    cxt[4].requirements =
+        "Arbitrary kernel R/W to place crafted jmp_buf structures. "
+        "ntoskrnl symbol resolution for longjmp and functional gadgets. "
+        "Target RIP must pass KeCheckStackAndTargetAddress (must be valid "
+        "kernel code address, stack within thread bounds). "
+        "Ref: https://github.com/Slowerzs/KeyJumper, "
+        "https://blog.slowerzs.net/posts/keyjumper/";
+    cxt[4].limitations  =
+        "KeCheckStackAndTargetAddress imposes constraints: RIP must be "
+        "within kernel module text sections, RSP must be within the "
+        "current thread's kernel stack bounds. Cannot jump to arbitrary "
+        "user-mode addresses or use stack addresses outside thread limits. "
+        "Gadget availability depends on ntoskrnl compiler output.";
+    cxt[4].compat_hvci  = DO_COMPAT_YES;
+    cxt[4].compat_kcfg  = DO_COMPAT_YES;
+    cxt[4].compat_kcet  = DO_COMPAT_YES;
+    cxt[4].compat_vtrp  = DO_COMPAT_YES;
+    cxt[4].feasibility  = DO_FEASIBLE_YES;
+
+    /* ---- 6. V-i-x-x Syscall Table Hijack (2025) ---- */
+    cxt[5].name         = "Syscall Table Hijack (KiServiceTable)";
+    cxt[5].author       = "V-i-x-x (2025)";
+    cxt[5].description  =
+        "Temporarily hijacks KiServiceTable (SSDT) entries to redirect "
+        "kernel syscall dispatch to attacker-controlled kernel functions. "
+        "Because SSDT entries are 32-bit offset values in a data table "
+        "(not code pointers validated by kCFG), modification bypasses "
+        "both kCFG and kCET. No return address is overwritten (the syscall "
+        "dispatcher's normal return path is used), so there is no kCET "
+        "violation. Can chain multiple gadgets by hijacking different "
+        "syscall entries sequentially. The W^X property is maintained "
+        "because only data (offset values) is modified, not code. VBS "
+        "does not protect SSDT entries from VTL0 kernel writes.";
+    cxt[5].mechanism    =
+        "1. Locate KiServiceTable base address in ntoskrnl\n"
+        "        2. Read original SSDT entry for target syscall number\n"
+        "        3. Calculate new 32-bit offset to desired kernel function\n"
+        "        4. Overwrite SSDT entry with new offset (atomic write)\n"
+        "        5. Trigger the hijacked syscall from user-mode\n"
+        "        6. Kernel dispatches to attacker-chosen function\n"
+        "        7. Restore original SSDT entry immediately after\n"
+        "        8. Chain: hijack entry A -> call -> restore -> hijack B -> ...";
+    cxt[5].requirements =
+        "Arbitrary kernel R/W for SSDT modification. ntoskrnl base address "
+        "and KiServiceTable offset. Knowledge of target function offsets "
+        "for calculating 32-bit SSDT entries. Must restore entries promptly "
+        "to avoid PatchGuard detection. "
+        "Ref: https://github.com/V-i-x-x/win11-kernel-execution-syscall-hijack";
+    cxt[5].limitations  =
+        "SSDT is monitored by PatchGuard: entries must be restored quickly "
+        "after use. Hijacked function must accept the syscall dispatcher's "
+        "calling convention. Target function must be within 32-bit offset "
+        "range of KiServiceTable base. Temporary modification window creates "
+        "a race condition with concurrent syscalls.";
+    cxt[5].compat_hvci  = DO_COMPAT_YES;
+    cxt[5].compat_kcfg  = DO_COMPAT_YES;
+    cxt[5].compat_kcet  = DO_COMPAT_YES;
+    cxt[5].compat_vtrp  = DO_COMPAT_YES;
+    cxt[5].feasibility  = DO_FEASIBLE_YES;
+
+    /* ---- 7. EuskalHack 2026 SSDT+Token Combined (Juan Sacco) ---- */
+    cxt[6].name         = "SSDT+Token Data-Only Combo";
+    cxt[6].author       = "Juan Sacco (EuskalHack/Hack.lu 2026)";
+    cxt[6].description  =
+        "Combined SSDT hijack and token manipulation technique, "
+        "live-demonstrated achieving SYSTEM on a fully updated Windows 11 "
+        "system with VBS, HVCI, and kCET all simultaneously enforced. "
+        "Uses native SSDT hijack to redirect a syscall to a token-modifying "
+        "kernel function, then triggers the hijacked syscall from user-mode "
+        "to escalate privileges. Also demonstrated Shadow SSDT "
+        "(W32pServiceTable) hijack for win32k syscall redirection. The "
+        "entire chain uses only data mutation: no new kernel code is "
+        "introduced, no ROP stack is constructed, and no return addresses "
+        "are modified. This validates that data-only attacks defeat even "
+        "the most hardened Windows configurations.";
+    cxt[6].mechanism    =
+        "1. SSDT hijack: modify KiServiceTable offset for target syscall\n"
+        "        2. Redirect to kernel function that sets token privileges\n"
+        "        3. Trigger hijacked syscall from user-mode context\n"
+        "        4. Kernel function modifies caller's token (SYSTEM)\n"
+        "        5. Restore SSDT entry immediately\n"
+        "        6. Shadow SSDT variant: same technique on W32pServiceTable\n"
+        "           for win32k syscall redirection\n"
+        "        7. Full SYSTEM achieved, all mitigations bypassed";
+    cxt[6].requirements =
+        "Arbitrary kernel R/W. ntoskrnl base + KiServiceTable offset. "
+        "win32k base + W32pServiceTable offset for Shadow SSDT variant. "
+        "Identification of a suitable kernel function that modifies token "
+        "or privilege data when called with controlled arguments.";
+    cxt[6].limitations  =
+        "PatchGuard monitors SSDT integrity: restoration must be immediate. "
+        "Target function selection is critical and build-specific. Shadow "
+        "SSDT hijack requires win32k to be mapped (GUI process context). "
+        "Ref: https://euskalhack.org/securitycongress2026/PDF/";
+    cxt[6].compat_hvci  = DO_COMPAT_YES;
+    cxt[6].compat_kcfg  = DO_COMPAT_YES;
+    cxt[6].compat_kcet  = DO_COMPAT_YES;
+    cxt[6].compat_vtrp  = DO_COMPAT_YES;
+    cxt[6].feasibility  = DO_FEASIBLE_YES;
 }
 
 /*
@@ -1845,6 +2393,15 @@ static void do_phase4_codexec(DO_CODEXEC_TECHNIQUE *cxt,
            "    NOTE: Data-only attacks (Phase 2) are generally preferred over\n"
            "    code execution techniques because they are simpler, more reliable,\n"
            "    and less likely to trigger behavioral detections.\n"
+           CLR_RESET "\n");
+
+    printf(CLR_INFO
+           "    2025-2026 RESEARCH UPDATE:\n"
+           "    Three major code execution techniques now bypass ALL kernel CFI:\n"
+           "    - KeyJumper JOP (Slowerzs 2025): kCFG YES, kCET YES via JOP/longjmp\n"
+           "    - Syscall Table Hijack (V-i-x-x 2025): data offsets bypass kCFG+kCET\n"
+           "    - SSDT+Token Combo (Sacco, EuskalHack 2026): full SYSTEM on hardened Win11\n"
+           "    kCET's shadow stack gap: checks returns but NOT where originally pushed\n"
            CLR_RESET "\n");
 
     /* Initialize technique catalog */
@@ -1923,6 +2480,57 @@ static void do_phase4_codexec(DO_CODEXEC_TECHNIQUE *cxt,
                     "reverse engineering effort.";
             }
         }
+
+        /* KeyJumper JOP: bypasses kCFG AND kCET, constrained by
+         * KeCheckStackAndTargetAddress */
+        if (i == 4) {
+            if (state->kcet_enforced) {
+                cxt[i].feasibility = DO_FEASIBLE_YES;
+                cxt[i].feasibility_reason =
+                    "CRITICAL: KeyJumper BYPASSES kCET. longjmp is a valid kCFG "
+                    "target, its internal helper JMPs (not RETs) to saved RIP, "
+                    "so shadow stack is never consulted. kCET checks return "
+                    "addresses but NOT where they were originally pushed. "
+                    "Constrained by KeCheckStackAndTargetAddress (kernel RIP + "
+                    "stack within thread bounds). Full kCET bypass confirmed.";
+            } else {
+                cxt[i].feasibility = DO_FEASIBLE_YES;
+                cxt[i].feasibility_reason =
+                    "No kCET enforcement. longjmp JOP works without shadow "
+                    "stack constraints. KeCheckStackAndTargetAddress constraints "
+                    "still apply (kernel RIP + valid stack bounds).";
+            }
+        }
+
+        /* V-i-x-x Syscall Table Hijack: bypasses all CFI mitigations */
+        if (i == 5) {
+            cxt[i].feasibility = DO_FEASIBLE_YES;
+            cxt[i].feasibility_reason =
+                "SSDT entries are 32-bit offsets (data, not code pointers). "
+                "Modification bypasses kCFG (no indirect call validation on "
+                "data). No return address overwrite, so no kCET violation. "
+                "Must restore entries before PatchGuard check cycle. Timing "
+                "window is narrow but sufficient for single-shot execution.";
+        }
+
+        /* EuskalHack 2026 SSDT+Token: demonstrated on hardened Win11 */
+        if (i == 6) {
+            if (state->hvci_enabled && state->kcfg_enabled &&
+                state->kcet_enforced) {
+                cxt[i].feasibility = DO_FEASIBLE_YES;
+                cxt[i].feasibility_reason =
+                    "Live-demonstrated at EuskalHack 2026 on THIS EXACT "
+                    "configuration: VBS + HVCI + kCET all enforced. Pure data "
+                    "mutation achieves SYSTEM. No new kernel code, no ROP, "
+                    "no return address modification. Fully validated.";
+            } else {
+                cxt[i].feasibility = DO_FEASIBLE_YES;
+                cxt[i].feasibility_reason =
+                    "SSDT+Token data-only combo is viable. Demonstrated on "
+                    "hardened Win11 (EuskalHack 2026). This system has fewer "
+                    "mitigations, making execution even more straightforward.";
+            }
+        }
     }
 
     /* Display each technique */
@@ -1980,6 +2588,17 @@ static void do_phase4_codexec(DO_CODEXEC_TECHNIQUE *cxt,
     PRINT_DETAIL("- Need to interact with kernel objects via API (not raw data)");
     PRINT_DETAIL("- Need to register callbacks or create kernel objects");
     PRINT_DETAIL("- Need to execute at elevated IRQL (DISPATCH_LEVEL)");
+
+    PRINT_SUBSECTION("2025-2026 Research Advances (Critical Findings):");
+    PRINT_DETAIL("- KeyJumper (Slowerzs 2025): longjmp JOP BYPASSES kCET entirely");
+    PRINT_DETAIL("  Shadow stack gap: checks return addrs but NOT where pushed");
+    PRINT_DETAIL("  longjmp is valid kCFG target, internal helper JMPs not RETs");
+    PRINT_DETAIL("- Syscall Table Hijack (V-i-x-x 2025): SSDT offsets are data,");
+    PRINT_DETAIL("  not code pointers. Bypasses kCFG + kCET + W^X + VBS.");
+    PRINT_DETAIL("- EuskalHack 2026 (Sacco): SYSTEM on Win11 with VBS+HVCI+kCET");
+    PRINT_DETAIL("  'No new kernel code, No ROP stack, Data mutation only'");
+    PRINT_DETAIL("- Conclusion: kCET default-off status + JOP/SSDT bypasses mean");
+    PRINT_DETAIL("  code integrity mitigations provide LIMITED protection in 2026");
 }
 
 
@@ -2100,6 +2719,7 @@ static void do_phase5_matrix(const DO_TECHNIQUE *techs,
     PRINT_LABEL("kCFG:", " %s", state->kcfg_enabled ? "Active" : "Inactive");
     PRINT_LABEL("kCET:", " %s", state->kcet_enforced ? "Enforced" : "Not Enforced");
     PRINT_LABEL("VT-rp/HLAT:", " %s", state->vtrp_active ? "Active" : "Inactive");
+    PRINT_LABEL("KDP Pool:", " %s", state->kdp_pool_active ? "Active (26H2+)" : "Inactive");
 
     printf("\n");
     PRINT_LABEL("Techniques Fully Viable:",
@@ -2142,11 +2762,44 @@ static void do_phase5_matrix(const DO_TECHNIQUE *techs,
         PRINT_DETAIL("2. SeCiCallbacks swap: replace with CFG-valid target");
         PRINT_DETAIL("   (Must select a function in the CFG bitmap)");
         PRINT_DETAIL("3. Load unsigned driver through bypassed DSE");
+        PRINT_DETAIL("   ALT: KVC BootBypass (admin + reboot, no kernel R/W needed)");
     } else {
         PRINT_DETAIL("1. Obtain arb R/W primitive");
         PRINT_DETAIL("2. SeCiCallbacks swap: replace CiValidateImageHeader");
         PRINT_DETAIL("3. Load unsigned driver through bypassed DSE");
     }
+
+    PRINT_SUBSECTION("Objective: Kernel Code Exec (kCET Enforced)");
+    if (state->kcet_enforced) {
+        PRINT_DETAIL("1. Obtain arb R/W primitive");
+        PRINT_DETAIL("2. KeyJumper JOP: longjmp as kCFG-valid dispatcher");
+        PRINT_DETAIL("   (JOP bypasses kCET: no RET instruction, no shadow stack)");
+        PRINT_DETAIL("   OR");
+        PRINT_DETAIL("2. SSDT Hijack: overwrite KiServiceTable offset entry");
+        PRINT_DETAIL("   (Offset data, not code pointer: bypasses kCFG + kCET)");
+        PRINT_DETAIL("3. Chain gadgets for arbitrary kernel function calls");
+    } else {
+        PRINT_DETAIL("1. kCET is NOT enforced: ROP chains are viable");
+        PRINT_DETAIL("2. KernelForge ROP or longjmp JOP for function calls");
+        PRINT_DETAIL("3. SSDT hijack also viable (simpler, PatchGuard-timed)");
+    }
+
+    PRINT_SUBSECTION("Objective: Full Rootkit (FudModule-Class)");
+    PRINT_DETAIL("1. Obtain arb R/W via kernel exploit (e.g., AFD.sys CVE)");
+    PRINT_DETAIL("2. PreviousMode KTHREAD: bootstrap full R/W from limited write");
+    PRINT_DETAIL("3. Callback DKOM: disable ALL notification callbacks");
+    PRINT_DETAIL("4. ETW Blinding: disable Threat Intelligence provider");
+    PRINT_DETAIL("5. Minifilter DKOM: unlink filesystem monitoring");
+    PRINT_DETAIL("6. EPROCESS Unlinking: hide rootkit process (Peekaboo timing)");
+    PRINT_DETAIL("   (All data-only, proven by Lazarus FudModule v3.0 on HVCI)");
+
+    PRINT_SUBSECTION("Objective: DSE Bypass (Advanced, 2026)");
+    PRINT_DETAIL("1. Mode 1: g_CiOptions patch (classic, needs arb R/W)");
+    PRINT_DETAIL("2. Mode 2: SeCiCallbacks redirect via ZwFlushInstructionCache");
+    PRINT_DETAIL("   (PatchGuard-safe trigger, NOT KDP-protected, 24H2/25H2)");
+    PRINT_DETAIL("3. Mode 3: KVC BootBypass (native subsystem app, pre-Defender)");
+    PRINT_DETAIL("   (skci.dll rename + reboot, requires admin, no kernel R/W)");
+    PRINT_DETAIL("   Ref: github.com/wesmar/kvc (351+ stars)");
 
     /* ---- Key Findings ---- */
     PRINT_SECTION("Key Findings");
@@ -2178,10 +2831,178 @@ static void do_phase5_matrix(const DO_TECHNIQUE *techs,
         PRINT_DETAIL("Enable VBS and HVCI for meaningful kernel protection.");
     }
 
+    /* ---- 2025-2026 Research Impact Assessment ---- */
+    PRINT_SECTION("2025-2026 Research Impact Assessment");
+
+    PRINT_WARN("CRITICAL: kCET IS NO LONGER A RELIABLE BARRIER");
+    printf("\n");
+    PRINT_DETAIL("KeyJumper (Slowerzs 2025): longjmp is a valid kCFG call target.");
+    PRINT_DETAIL("Its internal helper JMPs to saved RIP WITHOUT CFG validation.");
+    PRINT_DETAIL("JOP never executes RET, so the shadow stack is never consulted.");
+    PRINT_DETAIL("Shadow stack gap: kCET checks return addresses but NOT where");
+    PRINT_DETAIL("they were originally pushed. Result: FULL kCET bypass via JOP.");
+    PRINT_DETAIL("KeCheckStackAndTargetAddress constraints: kernel RIP + stack");
+    PRINT_DETAIL("within thread bounds (not a significant limitation).");
+    PRINT_DETAIL("Ref: github.com/Slowerzs/KeyJumper");
+    printf("\n");
+
+    PRINT_WARN("SSDT ENTRIES ARE DATA, NOT CODE POINTERS");
+    printf("\n");
+    PRINT_DETAIL("V-i-x-x (2025) and Juan Sacco (EuskalHack 2026) independently");
+    PRINT_DETAIL("demonstrated that SSDT/KiServiceTable offset entries bypass ALL");
+    PRINT_DETAIL("code integrity mitigations (kCFG, kCET, W^X, VBS). The offsets");
+    PRINT_DETAIL("are 32-bit data values, not indirect call targets. EuskalHack");
+    PRINT_DETAIL("achieved SYSTEM on fully patched Win11 with VBS+HVCI+kCET.");
+    PRINT_DETAIL("'No new kernel code, No ROP stack, Data mutation only.'");
+    printf("\n");
+
+    PRINT_WARN("SeCiCallbacks NOT PROTECTED BY KDP");
+    printf("\n");
+    PRINT_DETAIL("KVC/WESMAR (2026, 351+ stars): SeCiCallbacks is confirmed NOT");
+    PRINT_DETAIL("under KDP protection on Windows 11 24H2 and 25H2. Three bypass");
+    PRINT_DETAIL("modes including PatchGuard-safe callback redirect and BootBypass");
+    PRINT_DETAIL("(native subsystem app pre-Defender). KDP Pool (26H2) protects");
+    PRINT_DETAIL("SIDs and privilege values but NOT SeCiCallbacks or tokens.");
+    printf("\n");
+
+    PRINT_WARN("APT DATA-ONLY ROOTKITS ARE REAL (Lazarus FudModule v3.0)");
+    printf("\n");
+    PRINT_DETAIL("Lazarus FudModule v3.0 (2024) demonstrated a complete data-only");
+    PRINT_DETAIL("rootkit in the wild, exploiting AFD.sys zero-day (CVE-2024-38193).");
+    PRINT_DETAIL("All kernel callback types disabled, PreviousMode modified for");
+    PRINT_DETAIL("syscall filter bypass. Working under HVCI. This is not theoretical");
+    PRINT_DETAIL("research: it was observed in active APT campaigns.");
+    printf("\n");
+
+    if (state->kdp_pool_active) {
+        PRINT_INFO("KDP Pool Status: ACTIVE (26H2+)");
+        PRINT_DETAIL("Protected: SIDs, privilege LUIDs, default ACLs (.KDPRO)");
+        PRINT_DETAIL("NOT protected: TOKEN objects, EPROCESS.Token, callbacks,");
+        PRINT_DETAIL("  ETW structures, SSDT entries, SeCiCallbacks");
+        PRINT_DETAIL("Impact: Incremental hardening, does NOT block core attacks");
+    } else {
+        PRINT_INFO("KDP Pool Status: Inactive");
+        PRINT_DETAIL("All kernel data structures writable from VTL0 ring-0");
+    }
+
+    printf("\n");
+    PRINT_DETAIL("Outflank Peekaboo (2026): PatchGuard does NOT monitor function");
+    PRINT_DETAIL("pointers in kernel data sections or heap. IDT is EPT read-only");
+    PRINT_DETAIL("(unhookable from VTL0). Data manipulation is the only viable path.");
+
+    /* ---- KDP Pool Impact Matrix (26H2+) ---- */
+    PRINT_SECTION("KDP Pool Impact on Data-Only Techniques");
+
+    if (state->kdp_pool_active) {
+        PRINT_INFO("Windows 26H2 KDP Pool (.KDPRO section) is ACTIVE.");
+        PRINT_INFO("SLAT-enforced read-only protection on 0x2000 bytes of");
+        PRINT_INFO("ntoskrnl data. Per-technique impact assessment:");
+        printf("\n");
+
+        printf(CLR_CYAN
+               "    %-20s %-14s %s"
+               CLR_RESET "\n",
+               "Technique", "KDP Blocked?", "Reason");
+        do_print_table_divider(80);
+
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "TokenTheft", "NO", "TOKEN objects in pool, NOT in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "CallbackDKOM", "NO", "Callback arrays not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "ETWBlind", "NO", "ETW structures not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "MinifilterDKOM", "NO", "fltmgr lists not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "SeCiSwap", "NO", "SeCiCallbacks NOT KDP-protected (confirmed)");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "ObjTypeCB", "NO", "OBJECT_TYPE callbacks not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "PPLClear", "NO", "EPROCESS.Protection not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "WDigestCG", "NO", "User-mode (LSASS) data, not kernel");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "FudModule3", "NO", "All targets outside .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "Peekaboo", "NO", "ActiveProcessLinks not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "KVC-DSE", "NO", "SeCiCallbacks confirmed unprotected");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "SSDT-DO", "NO", "KiServiceTable not in .KDPRO");
+        printf("    %-20s " CLR_BAD "%-14s" CLR_RESET " %s\n",
+               "PrevMode", "NO", "KTHREAD in pool, not .KDPRO");
+
+        printf("\n");
+        PRINT_WARN("KDP Pool blocks ZERO cataloged data-only techniques.");
+        PRINT_DETAIL("Protected: Well-known SIDs, privilege LUID values, default ACLs");
+        PRINT_DETAIL("These are static identity data, not attack targets.");
+        PRINT_DETAIL("All dynamic kernel structures remain writable from VTL0 ring-0.");
+    } else {
+        PRINT_INFO("KDP Pool: Not active on this system.");
+        PRINT_DETAIL("All kernel data structures writable from VTL0 ring-0.");
+        PRINT_DETAIL("When/if 26H2 KDP Pool is deployed, impact on this catalog");
+        PRINT_DETAIL("will be ZERO: protected data (.KDPRO) does not overlap with");
+        PRINT_DETAIL("any technique's target structures.");
+    }
+
+    /* ---- kCET Default-Off Analysis ---- */
+    PRINT_SECTION("kCET Deployment Status Analysis (2026)");
+
+    PRINT_INFO("kCET (kernel CET shadow stacks) adoption status:");
+    printf("\n");
+    PRINT_DETAIL("Requirements: Intel 11th gen+ or AMD Zen 3+ CPU");
+    PRINT_DETAIL("            + Windows 11 22H2+ (build 22621+)");
+    PRINT_DETAIL("            + HVCI enabled and enforcing");
+    PRINT_DETAIL("            + Hardware CET MSR support (IA32_S_CET)");
+    printf("\n");
+
+    if (state->kcet_enforced) {
+        PRINT_OK("kCET is enforced on THIS system.");
+        PRINT_WARN("However, kCET can be bypassed via:");
+        PRINT_DETAIL("1. KeyJumper JOP: longjmp as kCFG-valid dispatcher,");
+        PRINT_DETAIL("   JMP-based chain never touches shadow stack");
+        PRINT_DETAIL("2. SSDT Hijack: 32-bit data offsets, not code pointers");
+        PRINT_DETAIL("3. Pure data-only attacks: never execute RET instructions");
+        PRINT_DETAIL("Effective protection: ROP chains ONLY (and even those");
+        PRINT_DETAIL("can be converted to JOP equivalents via KeyJumper)");
+    } else {
+        PRINT_BAD("kCET is NOT enforced on THIS system.");
+        PRINT_DETAIL("All code reuse techniques (ROP, JOP, SSDT hijack) viable.");
+        PRINT_DETAIL("Enterprise deployment rate remains low due to CPU reqs.");
+        PRINT_DETAIL("Even with kCET, KeyJumper JOP and SSDT hijack bypass it.");
+    }
+
+    /* ---- Technique Reference URLs ---- */
+    PRINT_SECTION("Research References (2024-2026)");
+
+    PRINT_DETAIL("KeyJumper kCET Bypass:");
+    PRINT_DETAIL("  https://github.com/Slowerzs/KeyJumper");
+    PRINT_DETAIL("  https://blog.slowerzs.net/posts/keyjumper/");
+    printf("\n");
+    PRINT_DETAIL("Syscall Table Hijack:");
+    PRINT_DETAIL("  https://github.com/V-i-x-x/win11-kernel-execution-syscall-hijack");
+    printf("\n");
+    PRINT_DETAIL("EuskalHack 2026 SSDT Data-Only:");
+    PRINT_DETAIL("  https://euskalhack.org/securitycongress2026/PDF/");
+    PRINT_DETAIL("  Also presented at Hack.lu 2026 as workshop");
+    printf("\n");
+    PRINT_DETAIL("KVC/WESMAR DSE Bypass:");
+    PRINT_DETAIL("  https://github.com/wesmar/kvc (351+ stars)");
+    printf("\n");
+    PRINT_DETAIL("Lazarus FudModule v3.0:");
+    PRINT_DETAIL("  CVE-2024-38193 (AFD.sys zero-day)");
+    PRINT_DETAIL("  ESET and AhnLab analysis reports, 2024");
+    printf("\n");
+    PRINT_DETAIL("Outflank PatchGuard Peekaboo:");
+    PRINT_DETAIL("  Outflank Blog, January 2026");
+    PRINT_DETAIL("  PatchGuard data section / heap pointer gap analysis");
+
     printf("\n");
     PRINT_INFO("Assessment complete. %d data-only techniques and %d "
                "code execution techniques evaluated.",
                DO_TECH_MAX, DO_CODEXEC_COUNT);
+    PRINT_INFO("Catalog includes techniques from: Lazarus APT, Slowerzs,");
+    PRINT_INFO("V-i-x-x, Juan Sacco, Outflank, KVC/WESMAR (2024-2026).");
     printf("\n");
 }
 

@@ -3,12 +3,17 @@
  *
  * Part of VTLZero - Windows VBS Attack Research Framework
  *
- * Performs five-phase Credential Guard analysis:
+ * Performs ten-phase Credential Guard analysis:
  *   1. State detection (lsaiso.exe, registry, Group Policy, UEFI lock)
  *   2. Attack surface analysis (protected/unprotected creds, weaknesses)
  *   3. VTL1 isolation boundary probing (memory access tests)
- *   4. Known bypass indicator checks (SpecterOps, VBS weaknesses)
+ *   4. Known bypass indicator checks (SpecterOps, PPL bypasses, VBS weaknesses)
  *   5. Security assessment with scored findings
+ *   6. DumpGuard RCG abuse chain (SpecterOps Oct 2025, UNPATCHED)
+ *   7. CG-immune attack paths (comprehensive technique table)
+ *   8. BTR Reforged Defender kill (Check Point, BH 2026, no CVE)
+ *   9. WDigest dynamic offset resolution (itm4n research)
+ *  10. Advanced research summary and red team playbook
  *
  * Build: cl /W4 /O2 credguard.c /link advapi32.lib
  *        (or integrate into VTLZero build system)
@@ -244,7 +249,7 @@ typedef struct _CG_FINDING {
     const char*  detail;
 } CG_FINDING;
 
-#define CG_MAX_FINDINGS 48
+#define CG_MAX_FINDINGS 96
 
 /* Per-run analysis state, threaded through all phases */
 typedef struct _CG_ANALYSIS_STATE {
@@ -322,6 +327,11 @@ static void  cg_phase2_attack_surface(CG_ANALYSIS_STATE* s);
 static void  cg_phase3_vtl1_probing(CG_ANALYSIS_STATE* s);
 static void  cg_phase4_bypass_indicators(CG_ANALYSIS_STATE* s);
 static void  cg_phase5_assessment(CG_ANALYSIS_STATE* s);
+static void  cg_phase6_dumpguard_rcg(CG_ANALYSIS_STATE* s);
+static void  cg_phase7_immune_paths(CG_ANALYSIS_STATE* s);
+static void  cg_phase8_btr_reforged(CG_ANALYSIS_STATE* s);
+static void  cg_phase9_wdigest_offsets(CG_ANALYSIS_STATE* s);
+static void  cg_phase10_research_summary(CG_ANALYSIS_STATE* s);
 
 
 /* ================================================================
@@ -1701,6 +1711,90 @@ static void cg_phase4_bypass_indicators(CG_ANALYSIS_STATE* s)
             }
         }
     }
+
+    /* ---- 4j. KslD.sys PPL Bypass Indicator (fndsec, Apr 2026) ---- */
+    PRINT_SUBSECTION("KslD.sys PPL Bypass Indicator (fndsec, Apr 2026)");
+
+    /*
+     * Windows Defender's own KslD.sys driver can be abused to bypass
+     * Protected Process Light (PPL) protection on lsass.exe.
+     * Key point: no driver loading needed, KslD.sys is already present
+     * on systems with Windows Defender installed.
+     * Microsoft response: "won't fix"
+     */
+    {
+        WCHAR ksldPath[MAX_PATH];
+        UINT  sysLen = GetSystemDirectoryW(ksldPath, MAX_PATH);
+        BOOL  ksld_present = FALSE;
+
+        if (sysLen > 0 && sysLen < MAX_PATH - 32) {
+            wcscat(ksldPath, L"\\drivers\\KslD.sys");
+            DWORD attr = GetFileAttributesW(ksldPath);
+            ksld_present = (attr != INVALID_FILE_ATTRIBUTES);
+        }
+
+        if (ksld_present) {
+            PRINT_BAD("KslD.sys PRESENT (Defender PPL bypass vector)");
+            PRINT_DETAIL("Windows Defender's own KslD.sys driver can bypass PPL");
+            PRINT_DETAIL("No additional driver loading required: already on disk");
+            PRINT_DETAIL("Enables LSASS memory access despite PPL protection");
+            PRINT_DETAIL("Microsoft response: will not fix (Apr 2026)");
+            cg_add_finding(s, CG_SEV_HIGH,
+                "KslD.sys PPL bypass vector present",
+                "Windows Defender's KslD.sys driver is present and can be "
+                "abused to bypass PPL on lsass.exe. No driver loading needed. "
+                "Microsoft has stated they will not fix this issue.");
+        } else {
+            PRINT_OK("KslD.sys not found (Defender PPL bypass vector absent)");
+            PRINT_DETAIL("KslD.sys is Defender's driver; absence reduces PPL attack surface");
+        }
+    }
+
+    /* ---- 4k. Kernel LiveDump PPL Bypass (Slowerzs, May 2024) ---- */
+    PRINT_SUBSECTION("Kernel LiveDump PPL Bypass (Slowerzs, May 2024)");
+
+    /*
+     * NtSystemDebugControl can be used for stealthy LSASS dumping
+     * that bypasses PPL enforcement. Described as the "stealthiest"
+     * PPL bypass technique available. Status: UNPATCHED.
+     */
+    {
+        typedef NTSTATUS (NTAPI *PFN_NtSystemDebugControl)(
+            ULONG   Command,
+            PVOID   InputBuffer,
+            ULONG   InputBufferLength,
+            PVOID   OutputBuffer,
+            ULONG   OutputBufferLength,
+            PULONG  ReturnLength
+        );
+
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PFN_NtSystemDebugControl pfnDbgCtl = NULL;
+
+        if (hNtdll) {
+            pfnDbgCtl = (PFN_NtSystemDebugControl)
+                GetProcAddress(hNtdll, "NtSystemDebugControl");
+        }
+
+        if (pfnDbgCtl) {
+            PRINT_WARN("NtSystemDebugControl available (LiveDump PPL bypass)");
+            PRINT_DETAIL("Kernel LiveDump via NtSystemDebugControl can dump LSASS");
+            PRINT_DETAIL("Bypasses PPL enforcement without driver loading");
+            PRINT_DETAIL("Described as 'stealthiest' PPL bypass technique (Slowerzs)");
+            PRINT_DETAIL("Status: UNPATCHED as of current Windows builds");
+            PRINT_DETAIL("Technique: kernel live dump captures lsass memory");
+            PRINT_DETAIL("without triggering standard AV/EDR dump detection");
+            cg_add_finding(s, CG_SEV_MEDIUM,
+                "Kernel LiveDump PPL bypass available",
+                "NtSystemDebugControl is resolvable, enabling stealthy "
+                "LSASS memory dump via kernel LiveDump. This bypasses PPL "
+                "and is unpatched. Combined with CG bypass, allows credential "
+                "extraction without triggering standard dump detection.");
+        } else {
+            PRINT_OK("NtSystemDebugControl not resolvable");
+            PRINT_DETAIL("LiveDump PPL bypass technique not available");
+        }
+    }
 }
 
 
@@ -2037,6 +2131,1058 @@ static void cg_phase5_assessment(CG_ANALYSIS_STATE* s)
 
 
 /* ================================================================
+ * PHASE 6: DUMPGUARD RCG ABUSE CHAIN ANALYSIS
+ *
+ * Analyzes the DumpGuard/Remote Credential Guard (RCG) abuse chain
+ * discovered by SpecterOps (Oct 2025). This technique bypasses
+ * Credential Guard by abusing the Remote Credential Guard protocol
+ * to extract NTLMv1 hashes and Kerberos service tickets.
+ *
+ * Status: UNPATCHED (Microsoft "will not service", Sept 24, 2025)
+ *
+ * References:
+ *   - SpecterOps "DumpGuard" research (Oct 2025)
+ *   - CG IUM interfaces: KerbCredIsoIum, NtlmCredIsoIum,
+ *     KerbCredIsoRemote, NtlmCredIsoRemote
+ * ================================================================ */
+
+static void cg_phase6_dumpguard_rcg(CG_ANALYSIS_STATE* s)
+{
+    PRINT_SECTION("PHASE 6: DumpGuard RCG Abuse Chain (SpecterOps, Oct 2025)");
+
+    PRINT_INFO("Analyzing Remote Credential Guard (RCG) abuse vectors");
+    PRINT_DETAIL("Status: UNPATCHED, Microsoft 'will not service' (Sept 24, 2025)");
+    printf("\n");
+
+    /* ---- 6a. RCG Attack Chain Overview ---- */
+    PRINT_SUBSECTION("Attack Chain Overview");
+
+    PRINT_INFO("The DumpGuard attack chain exploits Remote Credential Guard");
+    PRINT_INFO("to extract credential material despite CG VTL1 isolation:");
+    printf("\n");
+    PRINT_DETAIL("Step 1: Bypass TSIsLoopback check in termsrv.dll");
+    PRINT_DETAIL("  TSIsLoopback prevents RCG usage on loopback connections");
+    PRINT_DETAIL("  Bypass: bind to a non-loopback interface or patch the check");
+    PRINT_DETAIL("Step 2: Set CREDSSP_FLAG_REDIRECT flag in CredSSP negotiation");
+    PRINT_DETAIL("  Signals server to use Remote Credential Guard mode");
+    PRINT_DETAIL("  Triggers lsaiso.exe to serve credentials over RCG channel");
+    PRINT_DETAIL("Step 3: Reimplement TS SSP server-side authentication");
+    PRINT_DETAIL("  Custom SSP server accepts the RCG credential flow");
+    PRINT_DETAIL("  Intercepts credential material at the protocol layer");
+    PRINT_DETAIL("Step 4: Reimplement Negotiate/Kerberos server sides");
+    PRINT_DETAIL("  Full SPNEGO/Kerberos server implementation");
+    PRINT_DETAIL("  Captures authentication tokens and ticket data");
+    printf("\n");
+
+    /* ---- 6b. NTLMv1 Extraction via Static Challenge ---- */
+    PRINT_SUBSECTION("NTLMv1 Extraction via Static Challenge");
+
+    PRINT_BAD("CRITICAL: NTLMv1 hashes extractable with static challenge");
+    PRINT_DETAIL("Challenge value: 11 22 33 44 55 66 77 88");
+    PRINT_DETAIL("Static challenge enables rainbow table cracking (~1 min)");
+    PRINT_DETAIL("Path: MsV1_0Lm20GetChallengeResponse (SRV02 scenario)");
+    PRINT_DETAIL("Requirements: SYSTEM privileges + LUID, no SPN needed");
+    printf("\n");
+    PRINT_INFO("NTLMv1 with static challenge is trivially crackable:");
+    PRINT_DETAIL("Pre-computed rainbow tables cover the full DES keyspace");
+    PRINT_DETAIL("crack.sh and similar services crack in under 1 minute");
+    PRINT_DETAIL("Yields full NTLM hash equivalent for pass-the-hash attacks");
+
+    if (s->lsaiso_running) {
+        cg_add_finding(s, CG_SEV_CRITICAL,
+            "DumpGuard NTLMv1 extraction bypasses Credential Guard",
+            "The DumpGuard RCG abuse chain can extract NTLMv1 hashes "
+            "using a static challenge (1122334455667788), rendering "
+            "them crackable via rainbow tables in approximately 1 minute. "
+            "This completely bypasses CG's NTLM hash protection. "
+            "UNPATCHED: Microsoft 'will not service' this issue.");
+    }
+
+    /* ---- 6c. Kerberos Ticket Protection Analysis ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Kerberos Ticket Protection Boundaries");
+
+    PRINT_INFO("Credential Guard Kerberos protection analysis:");
+    printf("\n");
+
+    PRINT_PROTECTED("TGTs (Ticket Granting Tickets): session key encrypted by CG");
+    PRINT_DETAIL("  TGT session keys are wrapped by VTL1 trustlet");
+    PRINT_DETAIL("  TGT itself is opaque to VTL0 without the session key");
+    PRINT_DETAIL("  Cannot be exported or replayed from outside lsaiso.exe");
+    printf("\n");
+    PRINT_EXPOSED("Service Tickets (TGS): NOT protected by Credential Guard");
+    PRINT_DETAIL("  Service ticket session keys live in VTL0 lsass memory");
+    PRINT_DETAIL("  RCG abuse chain can extract service tickets directly");
+    PRINT_DETAIL("  Kerberoasting remains fully viable against CG deployments");
+    PRINT_DETAIL("  Service ticket encryption uses service account hash, not CG key");
+    printf("\n");
+
+    if (s->lsaiso_running) {
+        cg_add_finding(s, CG_SEV_HIGH,
+            "Kerberos service tickets not protected by CG",
+            "Credential Guard protects TGTs but NOT service tickets. "
+            "The DumpGuard chain and standard Kerberoasting can extract "
+            "service ticket material from VTL0 lsass memory.");
+    }
+
+    /* ---- 6d. Three Attack Scenarios ---- */
+    PRINT_SUBSECTION("DumpGuard Attack Scenarios");
+    printf("\n");
+
+    printf(CLR_DIM "    %-10s %-16s %-16s %-20s %s\n" CLR_RESET,
+           "Scenario", "Privileges", "SPN Required", "Extracts", "Path");
+    printf(CLR_DIM "    %-10s %-16s %-16s %-20s %s\n" CLR_RESET,
+           "---------", "---------------", "---------------",
+           "-------------------", "--------------------");
+    printf(CLR_INFO "    %-10s" CLR_RESET " %-16s %-16s %-20s %s\n",
+           "1: Own", "Standard user", "Yes", "Own session creds",
+           "RCG client flow");
+    printf(CLR_WARN "    %-10s" CLR_RESET " %-16s %-16s %-20s %s\n",
+           "2: All", "SYSTEM + SPN", "Yes", "ALL session creds",
+           "RCG server enum");
+    printf(CLR_BAD  "    %-10s" CLR_RESET " %-16s %-16s %-20s %s\n",
+           "3: SRV02", "SYSTEM + LUID", "No", "NTLMv1 responses",
+           "MsV1_0Lm20Get...");
+    printf("\n");
+
+    PRINT_INFO("Scenario 1: Own Credentials");
+    PRINT_DETAIL("  Valid SPN for a target service is required");
+    PRINT_DETAIL("  Standard user context is sufficient");
+    PRINT_DETAIL("  Extracts the current logon session credential material");
+    PRINT_DETAIL("  Use case: lateral movement from compromised user account");
+    printf("\n");
+
+    PRINT_INFO("Scenario 2: All Credentials");
+    PRINT_DETAIL("  Requires both a valid SPN and SYSTEM privileges");
+    PRINT_DETAIL("  Local administrator / SYSTEM context required");
+    PRINT_DETAIL("  Extracts ALL logon session credentials on the system");
+    PRINT_DETAIL("  Use case: full credential harvesting post-compromise");
+    printf("\n");
+
+    PRINT_INFO("Scenario 3: Server-Side (SRV02, most dangerous)");
+    PRINT_DETAIL("  SYSTEM privileges + LUID needed, NO SPN required");
+    PRINT_DETAIL("  Path: MsV1_0Lm20GetChallengeResponse");
+    PRINT_DETAIL("  Extracts NTLMv1 challenge-response with static challenge");
+    PRINT_DETAIL("  Use case: when no SPN is available, broadest applicability");
+    printf("\n");
+
+    /* ---- 6e. CG IUM Interface Analysis ---- */
+    PRINT_SUBSECTION("Credential Guard IUM Interface Map");
+
+    PRINT_INFO("CG IUM secure interfaces involved in the attack:");
+    printf("\n");
+    printf(CLR_DIM "    %-28s %-14s %s\n" CLR_RESET,
+           "Interface", "Direction", "Role");
+    printf(CLR_DIM "    %-28s %-14s %s\n" CLR_RESET,
+           "---------------------------", "-------------",
+           "------------------------------------");
+    printf(CLR_OK  "    %-28s" CLR_RESET " %-14s %s\n",
+           "KerbCredIsoIum", "VTL0 -> VTL1", "Local Kerberos credential isolation");
+    printf(CLR_OK  "    %-28s" CLR_RESET " %-14s %s\n",
+           "NtlmCredIsoIum", "VTL0 -> VTL1", "Local NTLM credential isolation");
+    printf(CLR_BAD "    %-28s" CLR_RESET " %-14s %s\n",
+           "KerbCredIsoRemote", "VTL0 -> VTL1", "Remote Kerberos (RCG abuse target)");
+    printf(CLR_BAD "    %-28s" CLR_RESET " %-14s %s\n",
+           "NtlmCredIsoRemote", "VTL0 -> VTL1", "Remote NTLM (RCG abuse target)");
+    printf("\n");
+    PRINT_DETAIL("The *Remote interfaces are the DumpGuard attack surface");
+    PRINT_DETAIL("They handle Remote Credential Guard protocol flows");
+    PRINT_DETAIL("Abuse: reimplementing server-side auth intercepts credential ops");
+    PRINT_DETAIL("Local (*Ium) interfaces are not directly exploitable via this chain");
+
+    /* ---- 6f. Detection Guidance ---- */
+    printf("\n");
+    PRINT_SUBSECTION("DumpGuard Detection Guidance");
+
+    PRINT_INFO("Primary detection: Monitor LsaCallAuthenticationPackage");
+    PRINT_BAD("Watch for NTLM challenge: 11 22 33 44 55 66 77 88");
+    PRINT_DETAIL("Static challenge is a strong indicator of DumpGuard exploitation");
+    PRINT_DETAIL("Normal NTLM challenges are random; a static value is anomalous");
+    printf("\n");
+    PRINT_INFO("Secondary detection indicators:");
+    PRINT_DETAIL("Unusual termsrv.dll / TS SSP initialization patterns");
+    PRINT_DETAIL("CredSSP negotiations with CREDSSP_FLAG_REDIRECT from localhost");
+    PRINT_DETAIL("Non-standard Negotiate/Kerberos server-side implementations");
+    PRINT_DETAIL("MsV1_0Lm20GetChallengeResponse calls from unexpected contexts");
+    PRINT_DETAIL("New listening TCP sockets on RDP-adjacent ports from lsass");
+    printf("\n");
+    PRINT_INFO("ETW providers for monitoring:");
+    PRINT_DETAIL("Microsoft-Windows-Security-Kerberos");
+    PRINT_DETAIL("Microsoft-Windows-Authentication/AuthenticationPolicyFailures");
+    PRINT_DETAIL("Microsoft-Windows-NTLM/Operational");
+    PRINT_DETAIL("Microsoft-Windows-TerminalServices-LocalSessionManager");
+
+    /* ---- 6g. Registry indicators for RCG configuration ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Remote Credential Guard Configuration Check");
+
+    {
+        DWORD rcgPolicy = 0;
+        BOOL  rcgSet = cg_read_reg_dword(
+            HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\Lsa",
+            L"DisableRestrictedAdmin",
+            &rcgPolicy);
+
+        if (rcgSet) {
+            PRINT_LABEL("DisableRestrictedAdmin:", "%lu", rcgPolicy);
+            if (rcgPolicy == 0) {
+                PRINT_DETAIL("Restricted Admin mode is enabled (interacts with RCG)");
+            }
+        } else {
+            PRINT_INFO("DisableRestrictedAdmin not set (default)");
+        }
+
+        DWORD rcgMode = 0;
+        BOOL  rcgModeSet = cg_read_reg_dword(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation",
+            L"RestrictedRemoteAdministration",
+            &rcgMode);
+
+        if (rcgModeSet) {
+            PRINT_LABEL("RCG Delegation Policy:", "%lu", rcgMode);
+            switch (rcgMode) {
+            case 1:
+                PRINT_DETAIL("Require Restricted Admin: RDP uses restricted admin mode");
+                break;
+            case 2:
+                PRINT_DETAIL("Require Remote Credential Guard: RCG enforced for RDP");
+                PRINT_WARN("RCG enforcement increases DumpGuard attack surface");
+                if (s->lsaiso_running) {
+                    cg_add_finding(s, CG_SEV_HIGH,
+                        "Remote Credential Guard enforced (DumpGuard surface)",
+                        "RCG is enforced by policy, expanding the DumpGuard "
+                        "attack surface. The RCG protocol flow can be abused "
+                        "to extract credentials despite Credential Guard.");
+                }
+                break;
+            case 3:
+                PRINT_DETAIL("Require Restricted Admin or RCG: either mode accepted");
+                break;
+            default:
+                PRINT_INFO("Unknown RCG delegation policy value: %lu", rcgMode);
+                break;
+            }
+        } else {
+            PRINT_INFO("No RCG/Restricted Admin delegation policy configured");
+            PRINT_DETAIL("Default: RCG not enforced, reduces DumpGuard surface");
+        }
+
+        /* Check CredSSP delegation settings */
+        DWORD allowDefCreds = 0;
+        if (cg_read_reg_dword(
+                HKEY_LOCAL_MACHINE,
+                L"SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation",
+                L"AllowDefaultCredentials",
+                &allowDefCreds)) {
+            PRINT_LABEL("AllowDefaultCredentials:", "%lu", allowDefCreds);
+            if (allowDefCreds == 1) {
+                PRINT_WARN("Default credential delegation allowed via GP");
+                PRINT_DETAIL("CredSSP may delegate credentials to configured servers");
+            }
+        }
+    }
+}
+
+
+/* ================================================================
+ * PHASE 7: CG-IMMUNE ATTACK PATHS ANALYSIS
+ *
+ * Comprehensive analysis of attack techniques that are completely
+ * unaffected by Credential Guard. These paths work regardless of
+ * whether CG is deployed, properly configured, and UEFI-locked.
+ *
+ * These are NOT bypasses; CG was never designed to prevent them.
+ * Red teamers should prioritize these over CG bypass attempts.
+ * ================================================================ */
+
+static void cg_phase7_immune_paths(CG_ANALYSIS_STATE* s)
+{
+    PRINT_SECTION("PHASE 7: CG-Immune Attack Paths");
+
+    PRINT_INFO("The following attack paths work REGARDLESS of Credential Guard");
+    PRINT_DETAIL("These are not bypasses; CG was never designed to prevent them");
+    PRINT_DETAIL("Red teams should prioritize these over CG bypass attempts");
+    printf("\n");
+
+    /* ---- 7a. Comprehensive CG-Immune Technique Table ---- */
+    PRINT_SUBSECTION("CG-Immune Attack Technique Matrix");
+    printf("\n");
+
+    printf(CLR_DIM "    %-34s %-14s %-10s %s\n" CLR_RESET,
+           "Attack Technique", "CG Impact", "Severity", "Notes");
+    printf(CLR_DIM "    %-34s %-14s %-10s %s\n" CLR_RESET,
+           "---------------------------------", "-------------", "---------",
+           "------------------------------------");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "Kerberoasting", "IMMUNE", "HIGH",
+           "Service tickets NOT protected by CG");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "AS-REP Roasting", "IMMUNE", "HIGH",
+           "No TGT needed, pre-auth disabled accts");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "SAM Database Extraction", "IMMUNE", "HIGH",
+           "Local account hashes, on-disk storage");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "LSA Secrets Dump", "IMMUNE", "HIGH",
+           "Service acct passwords, machine keys");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_YELLOW " %-10s" CLR_RESET
+           " %s\n",
+           "Cached Credentials (DCC2)", "IMMUNE", "MEDIUM",
+           "MS-Cache v2, offline crackable");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "DPAPI User Master Keys", "IMMUNE", "HIGH",
+           "NOT protected, decrypt user secrets");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_BAD  " %-10s" CLR_RESET
+           " %s\n",
+           "Machine Acct Coercion + Relay", "IMMUNE", "CRITICAL",
+           "PetitPotam/PrinterBug + NTLM relay");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "RBCD Abuse", "IMMUNE", "HIGH",
+           "Resource-Based Constrained Deleg.");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_BAD  " %-10s" CLR_RESET
+           " %s\n",
+           "DCSync", "IMMUNE", "CRITICAL",
+           "Replicates DC hashes via DRSUAPI");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "Silver Ticket (svc key known)", "IMMUNE", "HIGH",
+           "Forged service ticket, no DC contact");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_WARN " %-10s" CLR_RESET
+           " %s\n",
+           "Shadow Credentials", "IMMUNE", "HIGH",
+           "msDS-KeyCredentialLink abuse");
+
+    printf(CLR_BAD "    %-34s" CLR_RESET
+           CLR_BAD " %-14s" CLR_RESET
+           CLR_BAD  " %-10s" CLR_RESET
+           " %s\n",
+           "AD CS Abuse (ESC1-ESC13)", "IMMUNE", "CRITICAL",
+           "Certificate template exploitation");
+
+    printf("\n");
+
+    /* ---- 7b. Kerberoasting Deep Dive ---- */
+    PRINT_SUBSECTION("Kerberoasting (CG-Immune, Detailed)");
+
+    PRINT_DETAIL("Service tickets are encrypted with the service account's hash");
+    PRINT_DETAIL("CG protects TGTs in VTL1, but service tickets remain in VTL0");
+    PRINT_DETAIL("The TGT is used to request the service ticket, but the ticket");
+    PRINT_DETAIL("itself is encrypted by the KDC with the service key, not by CG");
+    printf("\n");
+    PRINT_DETAIL("Tools: Rubeus kerberoast / Impacket GetUserSPNs");
+    PRINT_DETAIL("Crack: hashcat -m 13100 (Kerberos 5 TGS-REP etype 23)");
+    PRINT_DETAIL("       hashcat -m 19700 (Kerberos 5 TGS-REP etype 17/18)");
+
+    if (s->domain_joined) {
+        cg_add_finding(s, CG_SEV_HIGH,
+            "Kerberoasting viable on domain-joined system (CG-immune)",
+            "Domain-joined system: Kerberos service tickets are not protected "
+            "by Credential Guard. Kerberoasting can extract service account "
+            "password hashes for offline cracking regardless of CG status.");
+    }
+
+    /* ---- 7c. AS-REP Roasting ---- */
+    printf("\n");
+    PRINT_SUBSECTION("AS-REP Roasting (CG-Immune)");
+
+    PRINT_DETAIL("Targets accounts with 'Do not require Kerberos pre-auth'");
+    PRINT_DETAIL("Does not require a TGT: no CG-protected material involved");
+    PRINT_DETAIL("AS-REP is encrypted with the user's password hash");
+    PRINT_DETAIL("Crackable offline with hashcat -m 18200");
+    PRINT_DETAIL("Tools: Rubeus asreproast / Impacket GetNPUsers");
+    PRINT_DETAIL("No privileges needed: any domain user can enumerate and request");
+
+    /* ---- 7d. SAM / LSA Secrets / Cached Credentials ---- */
+    printf("\n");
+    PRINT_SUBSECTION("SAM / LSA Secrets / Cached Credentials (CG-Immune)");
+
+    PRINT_BAD("All three are completely CG-immune (on-disk, not in VTL1):");
+    printf("\n");
+    PRINT_DETAIL("SAM Database:");
+    PRINT_DETAIL("  Local account NTLM hashes stored in SAM registry hive");
+    PRINT_DETAIL("  Path: HKLM\\SAM (backed by %SystemRoot%\\System32\\config\\SAM)");
+    PRINT_DETAIL("  Encrypted with SYSKEY (boot key from SYSTEM hive)");
+    PRINT_DETAIL("  CG does not protect local accounts at all");
+    printf("\n");
+    PRINT_DETAIL("LSA Secrets:");
+    PRINT_DETAIL("  Service account plaintext passwords (auto-logon, etc.)");
+    PRINT_DETAIL("  Machine account password ($MACHINE.ACC)");
+    PRINT_DETAIL("  DefaultPassword (auto-logon), VPN credentials");
+    PRINT_DETAIL("  Path: HKLM\\SECURITY\\Policy\\Secrets");
+    printf("\n");
+    PRINT_DETAIL("Cached Domain Credentials (DCC2 / MS-Cache v2):");
+    PRINT_DETAIL("  Last N domain logon password verifiers (default N=10)");
+    PRINT_DETAIL("  Path: HKLM\\SECURITY\\Cache");
+    PRINT_DETAIL("  Crackable offline: hashcat -m 2100 (slow, PBKDF2-based)");
+    PRINT_DETAIL("  NOT plaintext, but can be brute-forced for weak passwords");
+    printf("\n");
+    PRINT_DETAIL("Tools: secretsdump.py, mimikatz lsadump::sam/secrets/cache");
+    PRINT_DETAIL("       reg save HKLM\\SAM sam.bak + reg save HKLM\\SYSTEM sys.bak");
+
+    /* ---- 7e. DPAPI User Master Keys ---- */
+    printf("\n");
+    PRINT_SUBSECTION("DPAPI User Master Keys (CG-Immune)");
+
+    PRINT_BAD("DPAPI user master keys are NOT protected by Credential Guard");
+    printf("\n");
+    PRINT_DETAIL("User DPAPI master keys location:");
+    PRINT_DETAIL("  %%APPDATA%%\\Microsoft\\Protect\\<SID>\\<GUID>");
+    PRINT_DETAIL("  Encrypted with user password-derived key (SHA1/PBKDF2)");
+    printf("\n");
+    PRINT_DETAIL("What DPAPI master keys protect (all extractable):");
+    PRINT_DETAIL("  Chrome/Edge saved passwords and cookies");
+    PRINT_DETAIL("  WiFi network passwords (WPA2-PSK keys)");
+    PRINT_DETAIL("  RDP saved credentials (.rdg files)");
+    PRINT_DETAIL("  Windows Credential Manager entries");
+    PRINT_DETAIL("  Certificate private keys (user store)");
+    PRINT_DETAIL("  EFS encryption keys");
+    printf("\n");
+    PRINT_DETAIL("Decryption requires either:");
+    PRINT_DETAIL("  - User's current password hash (online/offline)");
+    PRINT_DETAIL("  - Domain DPAPI backup key (dpapi::backupkey, domain admin)");
+    PRINT_DETAIL("  - Previous user passwords (master key history)");
+    printf("\n");
+    PRINT_DETAIL("Note: CG protects domain logon credentials used to DERIVE");
+    PRINT_DETAIL("DPAPI keys, but master keys themselves remain accessible.");
+    PRINT_DETAIL("If the user's password hash is obtained via other means");
+    PRINT_DETAIL("(SAM dump, DCC2 crack, etc.), DPAPI keys are decryptable.");
+
+    /* ---- 7f. Machine Account Coercion + NTLM Relay ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Machine Account Coercion + NTLM Relay (CG-Immune)");
+
+    PRINT_BAD("Machine account authentication coercion is fully functional");
+    PRINT_BAD("CG does not protect machine account NTLM authentication");
+    printf("\n");
+    PRINT_INFO("Coercion techniques (all CG-immune):");
+    PRINT_DETAIL("PetitPotam     (MS-EFSRPC)  Coerce machine NTLM to attacker");
+    PRINT_DETAIL("PrinterBug     (MS-RPRN)    Coerce auth via SpoolService");
+    PRINT_DETAIL("DFSCoerce      (MS-DFSNM)   Coerce auth via DFS Namespace");
+    PRINT_DETAIL("ShadowCoerce   (MS-FSRVP)   Coerce auth via File Server VSS");
+    PRINT_DETAIL("CheeseOunce    (MS-EVEN)    Coerce auth via EventLog remoting");
+    printf("\n");
+    PRINT_INFO("Relay targets:");
+    PRINT_DETAIL("AD CS Web Enrollment (ESC8)   Obtain certificate as machine");
+    PRINT_DETAIL("LDAP/LDAPS                    RBCD setup, shadow credentials");
+    PRINT_DETAIL("SMB (if signing not enforced)  Lateral movement");
+    PRINT_DETAIL("HTTP (ADFS, Exchange)          Token/session hijacking");
+
+    /* ---- 7g. RBCD Abuse ---- */
+    printf("\n");
+    PRINT_SUBSECTION("RBCD Abuse (CG-Immune)");
+
+    PRINT_DETAIL("Resource-Based Constrained Delegation works unchanged with CG");
+    PRINT_DETAIL("Pure AD object manipulation, no credential extraction needed");
+    printf("\n");
+    PRINT_DETAIL("Requirements:");
+    PRINT_DETAIL("  GenericWrite/GenericAll on target computer object");
+    PRINT_DETAIL("  OR: ability to create new machine accounts (default: 10)");
+    printf("\n");
+    PRINT_DETAIL("Attack flow:");
+    PRINT_DETAIL("  1. Create/compromise machine account with known password");
+    PRINT_DETAIL("  2. Set msDS-AllowedToActOnBehalfOfOtherIdentity on target");
+    PRINT_DETAIL("  3. S4U2Self: request service ticket to self as target user");
+    PRINT_DETAIL("  4. S4U2Proxy: forward ticket to target service");
+    PRINT_DETAIL("  5. Result: service ticket as any user (e.g., Administrator)");
+    PRINT_DETAIL("Tools: Rubeus s4u, Impacket getST, StandIn");
+
+    /* ---- 7h. Additional CG-Immune Paths ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Additional CG-Immune Attack Paths");
+
+    PRINT_INFO("DCSync (CG-Immune):");
+    PRINT_DETAIL("  Requires: Replicating Directory Changes (All) rights");
+    PRINT_DETAIL("  Typically: Domain Admin or compromised DC permissions");
+    PRINT_DETAIL("  Directly replicates password hashes from the DC via DRSUAPI");
+    PRINT_DETAIL("  CG is irrelevant: data comes from DC, not local lsass");
+    printf("\n");
+
+    PRINT_INFO("Silver Ticket Forging (CG-Immune):");
+    PRINT_DETAIL("  Requires: service account hash (from Kerberoasting, etc.)");
+    PRINT_DETAIL("  Forge service tickets without contacting the KDC");
+    PRINT_DETAIL("  CG cannot prevent use of externally-obtained service keys");
+    printf("\n");
+
+    PRINT_INFO("Shadow Credentials (CG-Immune):");
+    PRINT_DETAIL("  Modify msDS-KeyCredentialLink on target user/computer");
+    PRINT_DETAIL("  Add attacker-controlled certificate for PKINIT auth");
+    PRINT_DETAIL("  Obtain TGT as target without knowing their password");
+    PRINT_DETAIL("  Pure AD object manipulation, no local credential access");
+    printf("\n");
+
+    PRINT_INFO("AD CS Exploitation (ESC1-ESC13, CG-Immune):");
+    PRINT_DETAIL("  Certificate template misconfigurations in AD CS");
+    PRINT_DETAIL("  Request certificates as other users/machines");
+    PRINT_DETAIL("  Use certificates for PKINIT authentication");
+    PRINT_DETAIL("  CG cannot prevent certificate-based attacks");
+    PRINT_DETAIL("  ESC8 (web enrollment + NTLM relay) is especially potent");
+
+    if (s->domain_joined && s->lsaiso_running) {
+        cg_add_finding(s, CG_SEV_INFO,
+            "Multiple CG-immune attack paths available",
+            "Despite Credential Guard deployment, numerous attack paths "
+            "remain viable: Kerberoasting, AS-REP roasting, SAM/LSA/DCC2 "
+            "extraction, DPAPI abuse, machine coercion + relay, RBCD, "
+            "DCSync, Shadow Credentials, and AD CS exploitation.");
+    }
+}
+
+
+/* ================================================================
+ * PHASE 8: BTR REFORGED DEFENDER KILL ANALYSIS
+ *
+ * Analyzes the BTR Reforged technique (Check Point, Black Hat 2026)
+ * that uses Microsoft's own BTR.sys boot-time remediation driver
+ * to delete Windows Defender components before they load.
+ *
+ * Key facts:
+ *   - BTR.sys: Microsoft-signed boot-time remediation driver
+ *   - RC4-encrypted transaction format, same hardcoded key across
+ *     18 builds (trivially decryptable)
+ *   - 3.5-minute "Golden Window" before Defender loads
+ *   - Can delete WdFilter.sys, WdBoot.sys, MsMpEng.exe at boot
+ *   - No CVE assigned, no patch planned
+ * ================================================================ */
+
+static void cg_phase8_btr_reforged(CG_ANALYSIS_STATE* s)
+{
+    PRINT_SECTION("PHASE 8: BTR Reforged Defender Kill (Check Point, BH 2026)");
+
+    PRINT_INFO("Analyzing BTR.sys boot-time Defender kill vector");
+    PRINT_DETAIL("Research: Check Point, Black Hat 2026");
+    PRINT_DETAIL("Status: No CVE assigned, no patch planned by Microsoft");
+    printf("\n");
+
+    /* ---- 8a. BTR.sys Driver Presence Check ---- */
+    PRINT_SUBSECTION("BTR.sys Boot-Time Remediation Driver");
+
+    PRINT_INFO("BTR.sys is a Microsoft-signed boot-start driver used for");
+    PRINT_INFO("'remediation' tasks during early OS initialization.");
+    printf("\n");
+    PRINT_DETAIL("Driver type:     Boot-start (SERVICE_BOOT_START)");
+    PRINT_DETAIL("Signature:       Microsoft-signed (WHQL production certificate)");
+    PRINT_DETAIL("Purpose:         Boot-time file/registry remediation");
+    PRINT_DETAIL("Abuse potential: Delete Defender components before they load");
+    printf("\n");
+
+    {
+        WCHAR btrPath[MAX_PATH];
+        UINT  sysLen = GetSystemDirectoryW(btrPath, MAX_PATH);
+        BOOL  btr_present = FALSE;
+
+        if (sysLen > 0 && sysLen < MAX_PATH - 32) {
+            wcscat(btrPath, L"\\drivers\\btr.sys");
+            DWORD attr = GetFileAttributesW(btrPath);
+            btr_present = (attr != INVALID_FILE_ATTRIBUTES);
+        }
+
+        if (btr_present) {
+            PRINT_WARN("BTR.sys PRESENT on system");
+            PRINT_DETAIL("Boot-time Defender kill vector is available");
+        } else {
+            PRINT_OK("BTR.sys not found on system");
+            PRINT_DETAIL("BTR Reforged attack requires BTR.sys to be present");
+            PRINT_DETAIL("Note: BTR.sys may be delivered via Windows Update");
+        }
+    }
+
+    /* ---- 8b. RC4 Transaction Format Weakness ---- */
+    printf("\n");
+    PRINT_SUBSECTION("RC4 Transaction Format Weakness");
+
+    PRINT_BAD("BTR.sys uses RC4 encryption with a HARDCODED key");
+    PRINT_DETAIL("Transaction files specify boot-time operations (file delete, etc.)");
+    PRINT_DETAIL("RC4 key: same hardcoded value across 18 known BTR.sys builds");
+    PRINT_DETAIL("Encryption is trivially reversible with the known key");
+    PRINT_DETAIL("Attacker can craft arbitrary boot-time remediation transactions");
+    printf("\n");
+    PRINT_INFO("Attack implication:");
+    PRINT_DETAIL("An attacker with admin/SYSTEM can write a crafted transaction");
+    PRINT_DETAIL("file that BTR.sys will process at next boot, deleting");
+    PRINT_DETAIL("Defender components before the AV engine initializes");
+    PRINT_DETAIL("The hardcoded RC4 key is extractable from any BTR.sys binary");
+
+    /* ---- 8c. Golden Window Analysis ---- */
+    printf("\n");
+    PRINT_SUBSECTION("3.5-Minute Golden Window");
+
+    PRINT_BAD("BTR.sys executes ~3.5 minutes BEFORE Defender loads");
+    printf("\n");
+
+    PRINT_INFO("Boot sequence timeline:");
+    PRINT_DETAIL("  T+0s       UEFI firmware / Secure Boot validation");
+    PRINT_DETAIL("  T+5s       bootmgr / winload.efi");
+    PRINT_DETAIL("  T+10s      ntoskrnl.exe + boot-start drivers load");
+    PRINT_DETAIL("  T+15s      BTR.sys EXECUTES (boot-start remediation)");
+    PRINT_DETAIL("  T+15-30s   BTR processes transaction files (deletes targets)");
+    PRINT_DETAIL("  ...        System/Auto-start services initialize");
+    PRINT_DETAIL("  T+~210s    MsMpEng.exe starts (Defender service)");
+    PRINT_DETAIL("  T+~210s    WdFilter.sys would load (but was deleted)");
+    printf("\n");
+
+    PRINT_INFO("Deletable targets during Golden Window:");
+    printf("\n");
+    printf(CLR_DIM "    %-24s %s\n" CLR_RESET,
+           "Component", "Impact");
+    printf(CLR_DIM "    %-24s %s\n" CLR_RESET,
+           "-----------------------", "--------------------------------------");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "WdFilter.sys", "Defender file system minifilter (real-time scan)");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "WdBoot.sys", "Defender ELAM driver (early launch anti-malware)");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "MsMpEng.exe", "Defender antimalware service executable");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "MpSvc.dll", "Defender service DLL");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "WdNisDrv.sys", "Defender network inspection system driver");
+    printf(CLR_BAD "    %-24s" CLR_RESET " %s\n",
+           "MpClient.dll", "Defender client interface library");
+
+    /* ---- 8d. Impact on CG Ecosystem ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Impact on Credential Guard Ecosystem");
+
+    PRINT_INFO("BTR Reforged does not directly bypass CG, but removes the");
+    PRINT_INFO("detection layer that monitors for CG bypass attempts:");
+    printf("\n");
+    PRINT_DETAIL("1. Defender provides behavioral monitoring for credential dumping");
+    PRINT_DETAIL("   AMSI scanning, minifilter hooking, ETW consumers all gone");
+    PRINT_DETAIL("2. With Defender killed at boot, CG bypass tools run undetected");
+    PRINT_DETAIL("   No WdFilter.sys = no file-based tool detection");
+    PRINT_DETAIL("   No MsMpEng.exe = no behavioral/heuristic analysis");
+    PRINT_DETAIL("3. Combined attack chain (highest impact):");
+    PRINT_DETAIL("   Phase A: BTR kill Defender at boot (no detection layer)");
+    PRINT_DETAIL("   Phase B: Downgrade CG via registry (if no UEFI lock)");
+    PRINT_DETAIL("   Phase C: Reboot, extract credentials unprotected");
+    PRINT_DETAIL("   OR Phase B: DumpGuard RCG abuse (CG stays but bypassed)");
+    PRINT_DETAIL("4. No CVE, no patch: persistent evasion capability");
+
+    if (s->lsaiso_running) {
+        cg_add_finding(s, CG_SEV_HIGH,
+            "BTR Reforged enables undetected CG bypass chain",
+            "Microsoft-signed BTR.sys can delete Defender components at boot "
+            "time using a hardcoded RC4 key. This removes detection coverage "
+            "for subsequent CG bypass techniques (DumpGuard, downgrade, "
+            "WDigest patching). No CVE assigned, no patch planned.");
+    }
+
+    /* ---- 8e. Detection Opportunities ---- */
+    printf("\n");
+    PRINT_SUBSECTION("BTR Reforged Detection Guidance");
+
+    PRINT_INFO("Detection points for BTR Reforged abuse:");
+    printf("\n");
+    PRINT_DETAIL("1. Monitor BTR transaction file creation/modification");
+    PRINT_DETAIL("   Watch for new files in BTR's transaction directory");
+    PRINT_DETAIL("   File content is RC4-encrypted but structure is known");
+    printf("\n");
+    PRINT_DETAIL("2. Post-boot Defender integrity verification");
+    PRINT_DETAIL("   Check WdFilter.sys/WdBoot.sys loaded status after boot");
+    PRINT_DETAIL("   Missing ELAM attestation = early boot tampering indicator");
+    printf("\n");
+    PRINT_DETAIL("3. Tamper Protection cloud telemetry");
+    PRINT_DETAIL("   Defender sends cloud alert before deletion takes effect");
+    PRINT_DETAIL("   Requires cloud connectivity during boot sequence");
+    printf("\n");
+    PRINT_DETAIL("4. Third-party EDR as backstop");
+    PRINT_DETAIL("   EDR with its own boot-start driver can detect Defender absence");
+    PRINT_DETAIL("   BTR only targets Defender components, not third-party EDR");
+    PRINT_DETAIL("   CrowdStrike CSAgent.sys, SentinelOne, etc. load independently");
+}
+
+
+/* ================================================================
+ * PHASE 9: WDIGEST DYNAMIC OFFSET RESOLUTION
+ *
+ * Analyzes WDigest credential isolation internals for dynamic
+ * offset resolution, based on itm4n's research. This approach
+ * resolves WDigest credential storage offsets dynamically rather
+ * than using hardcoded per-build offsets (EDRSandblast CSV method).
+ *
+ * Key technique:
+ *   - Analyze wdigest.dll SpInitialize for
+ *     SECPKG_STATE_CRED_ISOLATION_ENABLED (0x20)
+ *   - Cross-reference SpInitialize/SpAcceptCredentials for
+ *     g_IsCredGuardEnabled and g_fParameter_UseLogonCredential
+ *   - Superior to hardcoded offsets (survives Windows updates)
+ * ================================================================ */
+
+/* SECPKG_STATE flags (not in public SDK headers) */
+#define CG_SECPKG_STATE_CRED_ISOLATION_ENABLED  0x00000020
+
+static void cg_phase9_wdigest_offsets(CG_ANALYSIS_STATE* s)
+{
+    PRINT_SECTION("PHASE 9: WDigest Dynamic Offset Resolution (itm4n)");
+
+    PRINT_INFO("Analyzing WDigest credential isolation internals");
+    PRINT_DETAIL("Research: itm4n's WDigest SpInitialize analysis");
+    PRINT_DETAIL("Goal: Dynamic offset resolution vs. hardcoded CSV approach");
+    printf("\n");
+
+    /* ---- 9a. SpInitialize Analysis ---- */
+    PRINT_SUBSECTION("WDigest SpInitialize SECPKG_PARAMETERS Analysis");
+
+    PRINT_INFO("WDigest initialization flow for Credential Guard detection:");
+    printf("\n");
+    PRINT_DETAIL("1. LSA calls SpLsaModeInitialize to get the SSP dispatch table");
+    PRINT_DETAIL("2. LSA calls SpInitialize with SECPKG_PARAMETERS struct");
+    PRINT_DETAIL("3. SpInitialize reads SECPKG_PARAMETERS.MachineState bitmask");
+    PRINT_DETAIL("4. Checks for SECPKG_STATE_CRED_ISOLATION_ENABLED (0x20)");
+    PRINT_DETAIL("5. If bit 0x20 set: g_IsCredGuardEnabled = TRUE");
+    PRINT_DETAIL("6. This disables WDigest plaintext credential caching");
+    printf("\n");
+
+    PRINT_INFO("SECPKG_STATE_CRED_ISOLATION_ENABLED (0x%02X) indicates:",
+               CG_SECPKG_STATE_CRED_ISOLATION_ENABLED);
+    PRINT_DETAIL("Credential Guard (CG) is active and protecting credentials");
+    PRINT_DETAIL("WDigest must not cache plaintext passwords in l_LogSessList");
+    PRINT_DETAIL("Credential operations must be delegated to lsaiso.exe");
+
+    /* ---- 9b. Dynamic vs. Hardcoded Offset Resolution ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Dynamic vs. Hardcoded Offset Resolution");
+
+    PRINT_INFO("Traditional approach: EDRSandblast hardcoded CSV");
+    printf("\n");
+    PRINT_DETAIL("Maintains a CSV of per-build offsets for WDigest globals:");
+    PRINT_DETAIL("  g_IsCredGuardEnabled          offset varies per build");
+    PRINT_DETAIL("  g_fParameter_UseLogonCredential  offset varies per build");
+    PRINT_DETAIL("  l_LogSessList                 offset varies per build");
+    PRINT_DETAIL("Requires CSV update on every Windows cumulative update");
+    PRINT_DETAIL("LIMITATION: breaks on unknown/new wdigest.dll versions");
+    PRINT_DETAIL("LIMITATION: requires pre-computed database, OPSEC concern");
+    printf("\n");
+
+    PRINT_INFO("Dynamic approach: itm4n code-pattern method");
+    printf("\n");
+    PRINT_DETAIL("Disassemble SpInitialize to find MachineState check:");
+    PRINT_DETAIL("  Pattern: TEST [reg], 0x20 -> JZ/JNZ -> MOV [g_IsCredGuardEnabled], 1");
+    PRINT_DETAIL("  The MOV target address IS g_IsCredGuardEnabled");
+    printf("\n");
+    PRINT_DETAIL("Cross-reference SpAcceptCredentials for UseLogonCredential:");
+    PRINT_DETAIL("  Pattern: CMP [g_fParameter_UseLogonCredential], 0 -> JZ/JNZ");
+    PRINT_DETAIL("  Located by finding the branch that gates credential caching");
+    printf("\n");
+    PRINT_DETAIL("ADVANTAGE: resolves offsets at runtime from code patterns");
+    PRINT_DETAIL("ADVANTAGE: survives Windows updates without CSV maintenance");
+    PRINT_DETAIL("ADVANTAGE: smaller on-disk footprint, better OPSEC");
+
+    /* ---- 9c. Live WDigest Module Analysis ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Live WDigest Module Analysis");
+
+    {
+        HMODULE hWdigest = GetModuleHandleW(L"wdigest.dll");
+
+        if (hWdigest) {
+            PRINT_OK("wdigest.dll loaded at 0x%p", (void*)hWdigest);
+            PRINT_DETAIL("Module is loaded (expected inside lsass.exe context)");
+
+            /* Resolve SpInitialize export */
+            FARPROC pSpInit = GetProcAddress(hWdigest, "SpInitialize");
+            if (pSpInit) {
+                PRINT_OK("SpInitialize found at 0x%p", (void*)pSpInit);
+                PRINT_DETAIL("Primary offset resolution target for g_IsCredGuardEnabled");
+            } else {
+                PRINT_INFO("SpInitialize not directly exported");
+                PRINT_DETAIL("Must be located via SpLsaModeInitialize dispatch table");
+                PRINT_DETAIL("SpLsaModeInitialize returns SECPKG_FUNCTION_TABLE array");
+                PRINT_DETAIL("SpInitialize is at SECPKG_FUNCTION_TABLE.InitializeFn");
+            }
+
+            /* Resolve SpAcceptCredentials export */
+            FARPROC pSpAccept = GetProcAddress(hWdigest, "SpAcceptCredentials");
+            if (pSpAccept) {
+                PRINT_OK("SpAcceptCredentials found at 0x%p", (void*)pSpAccept);
+                PRINT_DETAIL("Cross-reference target for g_fParameter_UseLogonCredential");
+            } else {
+                PRINT_INFO("SpAcceptCredentials not directly exported");
+                PRINT_DETAIL("Located via SECPKG_FUNCTION_TABLE.AcceptCredentialsFn");
+            }
+
+            /* Check SpLsaModeInitialize (always exported) */
+            FARPROC pSpLsaInit = GetProcAddress(hWdigest, "SpLsaModeInitialize");
+            if (pSpLsaInit) {
+                PRINT_OK("SpLsaModeInitialize found at 0x%p", (void*)pSpLsaInit);
+                PRINT_DETAIL("Entry point for SSP registration, provides dispatch table");
+            }
+        } else {
+            PRINT_INFO("wdigest.dll not loaded in current process");
+            PRINT_DETAIL("Expected: wdigest.dll loads only inside lsass.exe");
+            PRINT_DETAIL("Analysis requires lsass.exe context or offline PE parsing");
+            PRINT_DETAIL("Offline: parse wdigest.dll PE from System32 directory");
+        }
+    }
+
+    /* ---- 9d. Key Global Variables Reference ---- */
+    printf("\n");
+    PRINT_SUBSECTION("WDigest Key Global Variables Reference");
+    printf("\n");
+
+    printf(CLR_DIM "    %-38s %-20s %s\n" CLR_RESET,
+           "Global Variable", "Resolution Method", "Purpose");
+    printf(CLR_DIM "    %-38s %-20s %s\n" CLR_RESET,
+           "-------------------------------------", "-------------------",
+           "--------------------------------------");
+    printf(CLR_INFO "    %-38s" CLR_RESET " %-20s %s\n",
+           "g_IsCredGuardEnabled",
+           "SpInitialize scan",
+           "CG active flag, blocks cred caching");
+    printf(CLR_INFO "    %-38s" CLR_RESET " %-20s %s\n",
+           "g_fParameter_UseLogonCredential",
+           "SpAcceptCreds xref",
+           "UseLogonCredential registry mirror");
+    printf(CLR_INFO "    %-38s" CLR_RESET " %-20s %s\n",
+           "l_LogSessList",
+           "SpAcceptCreds scan",
+           "Linked list of logon session creds");
+    printf(CLR_INFO "    %-38s" CLR_RESET " %-20s %s\n",
+           "g_pSPFunctions",
+           "SpInitialize param",
+           "LSA dispatch function table pointer");
+    printf(CLR_INFO "    %-38s" CLR_RESET " %-20s %s\n",
+           "g_MachineState",
+           "SpInitialize param",
+           "SECPKG_PARAMETERS.MachineState copy");
+    printf("\n");
+
+    /* ---- 9e. CG Bypass via WDigest Global Manipulation ---- */
+    PRINT_SUBSECTION("CG Bypass via WDigest Global Manipulation");
+
+    PRINT_INFO("Attack technique: Patch WDigest globals in lsass.exe memory");
+    printf("\n");
+    PRINT_DETAIL("1. Obtain kernel read/write primitive (BYOVD, exploit, etc.)");
+    PRINT_DETAIL("2. Resolve wdigest.dll base in lsass.exe address space");
+    PRINT_DETAIL("3. Scan SpInitialize code for SECPKG_STATE_CRED_ISOLATION check");
+    PRINT_DETAIL("   Look for: TEST [reg], 0x20 followed by conditional jump");
+    PRINT_DETAIL("   The MOV destination after the branch = g_IsCredGuardEnabled");
+    PRINT_DETAIL("4. Patch g_IsCredGuardEnabled = FALSE (0) in lsass memory");
+    PRINT_DETAIL("5. Scan SpAcceptCredentials for UseLogonCredential check");
+    PRINT_DETAIL("   Look for: CMP [addr], 0 followed by conditional jump");
+    PRINT_DETAIL("6. Patch g_fParameter_UseLogonCredential = TRUE (1)");
+    PRINT_DETAIL("7. Wait for new user logon (or force via lock screen + unlock)");
+    PRINT_DETAIL("8. WDigest caches plaintext credentials in l_LogSessList");
+    PRINT_DETAIL("9. Dump l_LogSessList for plaintext passwords");
+    printf("\n");
+
+    PRINT_WARN("Requirements for this technique:");
+    PRINT_DETAIL("Kernel read/write primitive to patch lsass memory");
+    PRINT_DETAIL("PPL bypass needed if RunAsPPL is enabled on lsass");
+    PRINT_DETAIL("VTL1 isolation still protects already-cached material");
+    PRINT_DETAIL("Only NEW logons after the patch will cache credentials");
+    PRINT_DETAIL("Social engineering may be needed to trigger re-authentication");
+
+    if (s->lsaiso_running) {
+        cg_add_finding(s, CG_SEV_HIGH,
+            "WDigest CG bypass via dynamic global patching viable",
+            "Dynamic offset resolution (itm4n method) can locate "
+            "g_IsCredGuardEnabled and g_fParameter_UseLogonCredential "
+            "in wdigest.dll within lsass.exe. Patching these globals "
+            "disables CG WDigest protection for subsequent logons. "
+            "Requires kernel r/w primitive or PPL bypass.");
+    }
+
+    /* ---- 9f. Registry vs. Runtime CG Enforcement ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Registry vs. Runtime CG Enforcement Layers");
+
+    PRINT_INFO("CG enforcement operates at two distinct layers:");
+    printf("\n");
+    printf(CLR_DIM "    %-22s %-32s %s\n" CLR_RESET,
+           "Layer", "Mechanism", "Attack Implication");
+    printf(CLR_DIM "    %-22s %-32s %s\n" CLR_RESET,
+           "---------------------", "-------------------------------",
+           "-------------------------------");
+    printf(CLR_INFO "    %-22s" CLR_RESET " %-32s %s\n",
+           "Boot-time (Registry)",
+           "LsaCfgFlags -> lsaiso.exe start",
+           "Downgrade via reg + reboot");
+    printf(CLR_INFO "    %-22s" CLR_RESET " %-32s %s\n",
+           "Runtime (SSP init)",
+           "SECPKG_STATE 0x20 -> SSP globals",
+           "Patch SSP globals in lsass");
+    printf("\n");
+
+    PRINT_DETAIL("Boot-time layer (checked once at boot):");
+    PRINT_DETAIL("  HKLM\\...\\Lsa\\LsaCfgFlags = 1|2");
+    PRINT_DETAIL("  Controls whether lsaiso.exe starts and VTL1 activates");
+    PRINT_DETAIL("  Attack: change to 0 and reboot (if no UEFI lock)");
+    printf("\n");
+    PRINT_DETAIL("Runtime layer (checked during SSP initialization):");
+    PRINT_DETAIL("  SECPKG_STATE_CRED_ISOLATION_ENABLED (0x20)");
+    PRINT_DETAIL("  Passed to each SSP's SpInitialize via SECPKG_PARAMETERS");
+    PRINT_DETAIL("  Controls per-package behavior (WDigest caching, etc.)");
+    PRINT_DETAIL("  Attack: even with lsaiso.exe running (boot-time OK),");
+    PRINT_DETAIL("  patching SSP runtime globals re-enables credential caching");
+    printf("\n");
+    PRINT_INFO("Key insight: the two layers are independent.");
+    PRINT_INFO("Patching runtime globals bypasses CG without disabling VBS/VTL1.");
+    PRINT_DETAIL("lsaiso.exe keeps running but WDigest ignores it for new logons");
+}
+
+
+/* ================================================================
+ * PHASE 10: ADVANCED RESEARCH SUMMARY AND RED TEAM PLAYBOOK
+ *
+ * Consolidates all advanced research findings into an actionable
+ * red team playbook with prioritized attack chains.
+ * ================================================================ */
+
+static void cg_phase10_research_summary(CG_ANALYSIS_STATE* s)
+{
+    PRINT_SECTION("PHASE 10: Advanced Research Summary & Red Team Playbook");
+
+    /* ---- 10a. Unpatched Vulnerability Summary ---- */
+    PRINT_SUBSECTION("Unpatched / Won't-Fix Vulnerability Summary");
+    printf("\n");
+
+    printf(CLR_DIM "    %-36s %-16s %-14s %s\n" CLR_RESET,
+           "Vulnerability", "Vendor Response", "Status", "Impact");
+    printf(CLR_DIM "    %-36s %-16s %-14s %s\n" CLR_RESET,
+           "-----------------------------------", "---------------",
+           "-------------", "---------------------------");
+    printf(CLR_BAD "    %-36s" CLR_RESET " %-16s %-14s %s\n",
+           "DumpGuard RCG NTLMv1 Extraction",
+           "Won't service", "UNPATCHED",
+           "Full CG NTLM bypass");
+    printf(CLR_BAD "    %-36s" CLR_RESET " %-16s %-14s %s\n",
+           "KslD.sys PPL Bypass",
+           "Won't fix", "UNPATCHED",
+           "PPL bypass via Defender driver");
+    printf(CLR_BAD "    %-36s" CLR_RESET " %-16s %-14s %s\n",
+           "Kernel LiveDump PPL Bypass",
+           "No response", "UNPATCHED",
+           "Stealthiest LSASS dump");
+    printf(CLR_BAD "    %-36s" CLR_RESET " %-16s %-14s %s\n",
+           "BTR Reforged Defender Kill",
+           "No CVE/patch", "UNPATCHED",
+           "Boot-time AV elimination");
+    printf(CLR_WARN "    %-36s" CLR_RESET " %-16s %-14s %s\n",
+           "WDigest Global Patching",
+           "By design", "KNOWN",
+           "CG bypass via SSP manipulation");
+    printf("\n");
+
+    /* ---- 10b. Prioritized Attack Chains ---- */
+    PRINT_SUBSECTION("Prioritized Attack Chains Against CG");
+    printf("\n");
+
+    PRINT_INFO("Chain 1: DumpGuard Direct (HIGHEST PRIORITY, no reboot)");
+    PRINT_DETAIL("  Prereqs: SYSTEM on target, termsrv.dll loaded");
+    PRINT_DETAIL("  1. Bypass TSIsLoopback check");
+    PRINT_DETAIL("  2. Set CREDSSP_FLAG_REDIRECT, reimplement TS SSP server");
+    PRINT_DETAIL("  3. Extract NTLMv1 with static challenge 1122334455667788");
+    PRINT_DETAIL("  4. Crack via rainbow tables (~1 min)");
+    PRINT_DETAIL("  Impact: Full NTLM hash recovery despite CG");
+    PRINT_DETAIL("  Detection risk: Low (no memory modification)");
+    printf("\n");
+
+    PRINT_INFO("Chain 2: BTR + CG Downgrade (requires reboot)");
+    PRINT_DETAIL("  Prereqs: Admin/SYSTEM, no UEFI lock on CG");
+    PRINT_DETAIL("  1. Write BTR transaction to kill Defender at next boot");
+    PRINT_DETAIL("  2. Set LsaCfgFlags=0 to disable CG");
+    PRINT_DETAIL("  3. Force reboot");
+    PRINT_DETAIL("  4. Post-boot: no Defender, no CG, standard extraction");
+    PRINT_DETAIL("  Impact: Complete credential exposure + no detection");
+    PRINT_DETAIL("  Detection risk: Moderate (reboot + config change)");
+    printf("\n");
+
+    PRINT_INFO("Chain 3: WDigest Patching (kernel r/w required)");
+    PRINT_DETAIL("  Prereqs: Kernel read/write primitive (BYOVD, exploit)");
+    PRINT_DETAIL("  1. Optional: KslD.sys or LiveDump for PPL bypass");
+    PRINT_DETAIL("  2. Resolve wdigest.dll globals via itm4n method");
+    PRINT_DETAIL("  3. Patch g_IsCredGuardEnabled=0, UseLogonCredential=1");
+    PRINT_DETAIL("  4. Trigger re-authentication (lock/unlock)");
+    PRINT_DETAIL("  5. Dump l_LogSessList for plaintext passwords");
+    PRINT_DETAIL("  Impact: Plaintext credentials despite CG (new logons)");
+    PRINT_DETAIL("  Detection risk: High (kernel driver + memory patching)");
+    printf("\n");
+
+    PRINT_INFO("Chain 4: CG-Immune Paths (no bypass needed)");
+    PRINT_DETAIL("  Prereqs: Varies by technique (domain user minimum)");
+    PRINT_DETAIL("  Priority order:");
+    PRINT_DETAIL("  a. Kerberoasting (any domain user, offline crack)");
+    PRINT_DETAIL("  b. Machine coercion + relay (SYSTEM, AD CS ESC8)");
+    PRINT_DETAIL("  c. SAM/LSA Secrets/DCC2 dump (admin, offline data)");
+    PRINT_DETAIL("  d. RBCD abuse (GenericWrite on computer object)");
+    PRINT_DETAIL("  e. DPAPI master key extraction (user password hash)");
+    PRINT_DETAIL("  f. DCSync (domain admin level)");
+    PRINT_DETAIL("  Impact: Varies, but CG provides zero protection");
+    PRINT_DETAIL("  Detection risk: Low to moderate per technique");
+
+    /* ---- 10c. Per-Scenario Decision Matrix ---- */
+    printf("\n");
+    PRINT_SUBSECTION("Red Team Decision Matrix");
+    printf("\n");
+
+    PRINT_INFO("IF CG active + UEFI lock + HVCI + Secure Boot:");
+    PRINT_DETAIL("  -> DumpGuard Chain 1 (best, no reboot, no driver)");
+    PRINT_DETAIL("  -> CG-Immune paths (Kerberoasting, relay, RBCD)");
+    PRINT_DETAIL("  -> WDigest patching (if kernel r/w available)");
+    printf("\n");
+
+    PRINT_INFO("IF CG active + NO UEFI lock:");
+    PRINT_DETAIL("  -> BTR + Downgrade Chain 2 (if reboot acceptable)");
+    PRINT_DETAIL("  -> DumpGuard Chain 1 (if stealth preferred)");
+    PRINT_DETAIL("  -> CG-Immune paths as supplementary");
+    printf("\n");
+
+    PRINT_INFO("IF CG active + UEFI lock + no HVCI:");
+    PRINT_DETAIL("  -> BYOVD for kernel r/w -> WDigest patching Chain 3");
+    PRINT_DETAIL("  -> DumpGuard Chain 1 (simpler, no driver)");
+    PRINT_DETAIL("  -> CG-Immune paths");
+    printf("\n");
+
+    PRINT_INFO("IF CG not active:");
+    PRINT_DETAIL("  -> Standard credential extraction (Mimikatz, etc.)");
+    PRINT_DETAIL("  -> KslD.sys/LiveDump if PPL is enabled on lsass");
+    PRINT_DETAIL("  -> BTR for Defender evasion if needed");
+}
+
+
+/* ================================================================
  * ENTRY POINT
  * ================================================================ */
 
@@ -2087,6 +3233,11 @@ void vtlzero_credguard_probe(void)
     cg_phase3_vtl1_probing(&state);
     cg_phase4_bypass_indicators(&state);
     cg_phase5_assessment(&state);
+    cg_phase6_dumpguard_rcg(&state);
+    cg_phase7_immune_paths(&state);
+    cg_phase8_btr_reforged(&state);
+    cg_phase9_wdigest_offsets(&state);
+    cg_phase10_research_summary(&state);
 
     /* Final separator */
     printf("\n" CLR_BANNER

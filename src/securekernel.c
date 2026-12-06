@@ -1374,7 +1374,12 @@ static const SK_VULN_ENTRY g_sk_vulns[] = {
         "write in the Secure Kernel's hot patch undo table buffer. "
         "A compromised VTL0 kernel could leverage this to write "
         "past the allocated buffer, potentially corrupting adjacent "
-        "Secure Kernel heap metadata.",
+        "Secure Kernel heap metadata. "
+        "Root cause detail: TransferMdl->ByteCount was completely "
+        "unchecked, allowing the attacker to control the exact size "
+        "of the out-of-bounds write. The write length is directly "
+        "determined by the attacker-supplied ByteCount value, making "
+        "the OOB write precisely controllable in both size and content.",
         "Patched",
         "April 2020",
         "Microsoft Internal"
@@ -1392,7 +1397,23 @@ static const SK_VULN_ENTRY g_sk_vulns[] = {
         "malicious MDL that caused the Secure Kernel to release PTEs "
         "it should not, potentially breaking VTL1 memory isolation. "
         "This was a fundamental trust boundary violation in the MDL "
-        "transfer protocol.",
+        "transfer protocol. "
+        "Full 6-step exploitation chain: "
+        "(1) VS heap shaping: groom the VTL1 (Virtual Secure) heap to "
+        "place controlled allocations adjacent to target structures. "
+        "(2) MDL linked list corruption: craft a malicious MDL chain "
+        "that corrupts the linked list pointers during unmap processing. "
+        "(3) PTE bitmap hint manipulation: abuse the corrupted state to "
+        "influence the PTE allocation bitmap's hint pointer, controlling "
+        "which PTEs are allocated next. "
+        "(4) Arbitrary write: leverage the PTE bitmap corruption to gain "
+        "a write primitive to an attacker-chosen address in VTL1. "
+        "(5) Page permission alteration: use the arbitrary write to modify "
+        "VTL1 page table entries, changing page permissions (e.g., making "
+        "read-only pages writable). "
+        "(6) Callback pointer overwrite: overwrite a function pointer in "
+        "a VTL1 callback structure to redirect Secure Kernel execution "
+        "flow, achieving code execution within VTL1.",
         "Patched",
         "April 2020",
         "Microsoft Internal"
@@ -1451,7 +1472,14 @@ static const SK_VULN_ENTRY g_sk_vulns[] = {
         "address of the Secure Pool (0xFFFF9B0000000000) and the "
         "simple SK_SECURE_POOL_HEADER structure (0x10 bytes), this "
         "overflow had a deterministic memory layout, making "
-        "exploitation potentially reliable.",
+        "exploitation potentially reliable. "
+        "Patch diff analysis: the vulnerable code used v57=a1 (a "
+        "32-bit assignment with no bounds check), allowing the full "
+        "range of the input parameter as a size. The patch changed "
+        "this to v9=a1&0xFFF (a 64-bit variable with a page-aligned "
+        "mask), and added an explicit bounds check: v9+48 < 4096. "
+        "This caps the effective size to a single page (4096 bytes) "
+        "minus the 48-byte header, preventing the overflow.",
         "Patched",
         "October 2024",
         "Microsoft Internal"
@@ -1463,14 +1491,23 @@ static const SK_VULN_ENTRY g_sk_vulns[] = {
         "TOCTOU Double-Fetch",
         "A time-of-check-time-of-use (TOCTOU) vulnerability in the "
         "IumCrypto secure service call's output marshaling. The "
-        "SkpMarshalCryptoParamsOut function read the output buffer "
-        "size from shared memory twice: once to validate that the "
-        "buffer was large enough, and once to perform the copy. A "
-        "concurrent VTL0 thread could modify the size between the "
-        "check and the use, causing the Secure Kernel to copy more "
-        "data than the buffer could hold. This is a classic double-"
-        "fetch pattern where shared VTL0 memory is trusted across "
-        "multiple reads.",
+        "SkpMarshalCryptoParamsOut function performed a double-fetch "
+        "on the same user pointer: first calling ProbeForWrite to "
+        "validate the output buffer, then calling memmove on the "
+        "same user pointer to copy the results. A concurrent VTL0 "
+        "thread could swap the pointer between the ProbeForWrite "
+        "validation and the memmove copy, redirecting the write to "
+        "an arbitrary location. The patch copies the user pointer to "
+        "a local variable first, ensuring both the probe and the "
+        "copy operate on the same captured address. "
+        "Exploitation characteristics: approximately 1,000 to 10,000 "
+        "race attempts are needed to reliably win the race window. "
+        "This vulnerability is triggerable from VBS Enclaves (not "
+        "just Trustlets) via the EnclaveSealData and "
+        "EnclaveUnsealData APIs, which internally invoke IumCrypto "
+        "subcalls 0 (Encrypt) and 1 (Decrypt). This means any VBS "
+        "Enclave running in a process can reach this code path, "
+        "expanding the attack surface beyond Trustlets.",
         "Patched",
         "Unknown",
         "AMOSSYS Research"
@@ -1489,8 +1526,15 @@ static const SK_VULN_ENTRY g_sk_vulns[] = {
         "between the two reads, causing the Secure Kernel to operate on "
         "an arbitrary, unvalidated pointer. This breaks the fundamental "
         "assumption that VTL0-sourced data can be read multiple times "
-        "safely. Discovered and documented by Jagt in 'Into The Fog' "
-        "(Radboud University, 2025). AS OF 2025, THIS REMAINS UNPATCHED.",
+        "safely. "
+        "Reachability constraint: this code path is reachable ONLY from "
+        "Trustlets (IUM processes), NOT from VBS Enclaves. The trigger "
+        "is NtSetInformationProcess (syscall number 28 in the IUM syscall "
+        "table), which is dispatched through SSCN 165 to the Secure "
+        "Kernel. VBS Enclaves do not have access to this syscall path. "
+        "Discovered and documented by Jagt in 'Into The Fog' "
+        "(Radboud University, 2025). AS OF THE THESIS PUBLICATION DATE, "
+        "THIS REMAINS UNPATCHED.",
         "UNPATCHED",
         NULL,
         "Jagt (Radboud University, 2025)"
@@ -2155,26 +2199,102 @@ static void phase3_known_vulnerabilities(void)
     PRINT_DETAIL("   Root cause: VTL0 shared memory read multiple times without");
     PRINT_DETAIL("   capture-then-validate. VTL0 is untrusted; any value in shared");
     PRINT_DETAIL("   memory can be changed by a concurrent VTL0 thread between reads.");
-    PRINT_DETAIL("   Mitigation: Copy-once from shared memory to local SK buffer,");
-    PRINT_DETAIL("   then operate only on the local copy.");
+    PRINT_DETAIL("   Pattern: ProbeForWrite(user_ptr); ... memmove(user_ptr, ...)");
+    PRINT_DETAIL("   The two accesses to user_ptr create a race window.");
+    PRINT_DETAIL("   Mitigation: Copy pointer to local variable first, then use the");
+    PRINT_DETAIL("   local copy for both the probe and the memory operation.");
+    PRINT_DETAIL("   Race effort: ~1,000-10,000 attempts for reliable exploitation.");
     printf("\n");
     PRINT_DETAIL("2. Buffer Overflow (2 instances)");
     PRINT_DETAIL("   Root cause: Size/length parameters from VTL0 not validated");
     PRINT_DETAIL("   against allocated buffer bounds before memory operations.");
     PRINT_DETAIL("   Secure Pool's fixed layout makes exploitation deterministic.");
+    PRINT_DETAIL("   Patch pattern: Add bounds check with page-aligned mask (& 0xFFF)");
+    PRINT_DETAIL("   and explicit size+offset < limit comparison.");
     printf("\n");
     PRINT_DETAIL("3. MDL Trust Boundary (1 instance)");
     PRINT_DETAIL("   Root cause: MDL structures from VTL0 trusted without full");
     PRINT_DETAIL("   validation. MDL->ByteCount and page frame numbers should be");
     PRINT_DETAIL("   treated as adversary-controlled input.");
+    PRINT_DETAIL("   Exploitation chain: heap shaping -> MDL list corruption ->");
+    PRINT_DETAIL("   PTE bitmap -> arbitrary write -> page permissions -> code exec");
     printf("\n");
     PRINT_DETAIL("4. Downgrade Attack (1 instance)");
     PRINT_DETAIL("   Root cause: Insufficient version validation in the update path.");
     PRINT_DETAIL("   System files could be replaced with older vulnerable versions.");
+    PRINT_DETAIL("   Unique property: Undoes patches while system reports as current.");
     printf("\n");
     PRINT_DETAIL("5. Race Condition (1 instance)");
     PRINT_DETAIL("   Root cause: Context structure modified between validation and");
     PRINT_DETAIL("   use during VTL transition. Timing window in multi-threaded VTL0.");
+
+    PRINT_SECTION("Exploitation Chain Reference");
+    PRINT_INFO("Known VTL0-to-VTL1 exploitation chains and primitives:");
+    printf("\n");
+
+    PRINT_SUBSECTION("Chain A: SSCN Handler Overflow -> Secure Pool Corruption");
+    PRINT_DETAIL("1. Trigger a buffer overflow in an SSCN handler (e.g., CVE-2024-43528)");
+    PRINT_DETAIL("2. Overflow corrupts adjacent SK_SECURE_POOL_HEADER");
+    PRINT_DETAIL("3. Forge the Signature field (cookie XOR tag XOR handle)");
+    PRINT_DETAIL("4. Redirect pool free-list to attacker-controlled address");
+    PRINT_DETAIL("5. Next allocation at that address provides arbitrary write");
+    PRINT_DETAIL("6. Overwrite a function pointer (e.g., in SkpgContext)");
+    PRINT_DETAIL("7. Wait for timer callback to gain VTL1 code execution");
+    PRINT_DETAIL("Pre-requisite: Know the pool cookie (via info leak) or brute-force");
+    printf("\n");
+
+    PRINT_SUBSECTION("Chain B: MDL Corruption -> PTE Manipulation");
+    PRINT_DETAIL("1. Shape the VTL1 heap with controlled allocations (VS heap shaping)");
+    PRINT_DETAIL("2. Send a crafted MDL via SkmmUnmapMdl (CVE-2020-0918 pattern)");
+    PRINT_DETAIL("3. Corrupt the MDL linked list to influence PTE bitmap hints");
+    PRINT_DETAIL("4. Gain control of which PTEs are allocated next");
+    PRINT_DETAIL("5. Write to PTE entries to change page permissions (RW -> RWX)");
+    PRINT_DETAIL("6. Place shellcode in the now-executable page");
+    PRINT_DETAIL("7. Redirect a callback pointer to the shellcode page");
+    printf("\n");
+
+    PRINT_SUBSECTION("Chain C: TOCTOU -> Buffer Redirect -> Write Primitive");
+    PRINT_DETAIL("1. Call a vulnerable SSCN (e.g., IumCrypto via EnclaveSealData)");
+    PRINT_DETAIL("2. Race a concurrent thread to swap the output pointer");
+    PRINT_DETAIL("3. Win the race to redirect the write to a chosen VTL1 address");
+    PRINT_DETAIL("4. Overwrite a code pointer or security-critical data");
+    PRINT_DETAIL("5. Requires ~1K-10K attempts, parallelizable across cores");
+    printf("\n");
+
+    PRINT_SUBSECTION("Chain D: Downgrade -> Reintroduce Vulnerability -> Exploit");
+    PRINT_DETAIL("1. Use Windows Downdate (CVE-2024-21302) to replace VTL1 binaries");
+    PRINT_DETAIL("2. Downgrade securekernel.exe to a version with known bugs");
+    PRINT_DETAIL("3. System reports as fully patched (bypass integrity reporting)");
+    PRINT_DETAIL("4. Exploit the reintroduced vulnerability (e.g., CVE-2020-0918)");
+    PRINT_DETAIL("5. This is a meta-attack: turns any patched vuln into a live one");
+
+    PRINT_SECTION("Reachability Matrix");
+    PRINT_INFO("Which callers can reach which vulnerability classes:");
+    PRINT_DETAIL("");
+
+    printf(CLR_BOLD "    %-36s %-10s %-10s %-10s" CLR_RESET "\n",
+           "Vulnerability", "VTL0 Kern", "Trustlet", "Enclave");
+    printf(CLR_DIM "    %-36s %-10s %-10s %-10s" CLR_RESET "\n",
+           "------------------------------------", "----------",
+           "----------", "----------");
+    printf("    %-36s " CLR_BAD "%-10s" CLR_RESET " %-10s %-10s\n",
+           "CVE-2020-0917 (OOB Write)", "YES", "No", "No");
+    printf("    %-36s " CLR_BAD "%-10s" CLR_RESET " %-10s %-10s\n",
+           "CVE-2020-0918 (MDL Flaw)", "YES", "No", "No");
+    printf("    %-36s " CLR_BAD "%-10s" CLR_RESET " %-10s %-10s\n",
+           "CVE-2024-21302 (Downgrade)", "YES", "No", "No");
+    printf("    %-36s " CLR_BAD "%-10s" CLR_RESET " %-10s %-10s\n",
+           "CVE-2024-38106 (Race)", "YES", "No", "No");
+    printf("    %-36s " CLR_BAD "%-10s" CLR_RESET " %-10s %-10s\n",
+           "CVE-2024-43528 (Heap Overflow)", "YES", "No", "No");
+    printf("    %-36s %-10s " CLR_BAD "%-10s" CLR_RESET " " CLR_BAD "%-10s" CLR_RESET "\n",
+           "IumCrypto TOCTOU", "No", "YES", "YES");
+    printf("    %-36s %-10s " CLR_BAD "%-10s" CLR_RESET " %-10s\n",
+           "SkpspTlsReplaceVector (UNPATCHED)", "No", "YES", "No");
+    PRINT_DETAIL("");
+    PRINT_INFO("VTL0 Kern: Requires compromised VTL0 kernel (Ring 0 VTL0)");
+    PRINT_INFO("Trustlet:  Reachable from IUM Ring 3 processes in VTL1");
+    PRINT_INFO("Enclave:   Reachable from VBS Enclaves (EnclaveSealData etc.)");
 }
 
 
@@ -2310,6 +2430,64 @@ static void phase4_hyperguard_assessment(void)
     PRINT_DETAIL("4. Hypervisor-level compromise bypasses HyperGuard entirely");
     PRINT_DETAIL("5. SKPG_EXTENT_SKPG_CONTEXT (0x1016) is self-referential, any");
     PRINT_DETAIL("   corruption of the context before the check detects it is a window");
+    printf("\n");
+    PRINT_WARN("Attack scenarios against HyperGuard:");
+    printf("\n");
+    PRINT_DETAIL("Scenario A: Race the timer");
+    PRINT_DETAIL("  Modify a protected extent, perform the malicious action, then");
+    PRINT_DETAIL("  restore the extent before the next timer check fires. The check");
+    PRINT_DETAIL("  interval creates a window for transient modifications. This is");
+    PRINT_DETAIL("  analogous to PatchGuard timing attacks but harder because the");
+    PRINT_DETAIL("  timer infrastructure is in inaccessible VTL1 memory.");
+    printf("\n");
+    PRINT_DETAIL("Scenario B: Corrupt SkpgContext itself");
+    PRINT_DETAIL("  If an attacker gains an arbitrary write in VTL1 (e.g., via a");
+    PRINT_DETAIL("  secure pool overflow), they could target SkpgContext to:");
+    PRINT_DETAIL("  - Zero out the number of registered extents (offset 0x010)");
+    PRINT_DETAIL("  - Overwrite TimerRoutine (offset 0x250) with a no-op");
+    PRINT_DETAIL("  - Modify the check interval to an extremely large value");
+    PRINT_DETAIL("  SKPG_EXTENT_SKPG_CONTEXT (0x1016) attempts to prevent this");
+    PRINT_DETAIL("  via self-referential checking, but there is a TOCTOU window");
+    PRINT_DETAIL("  between the corruption and the next self-check.");
+    printf("\n");
+    PRINT_DETAIL("Scenario C: Data-only attacks (avoid code modification)");
+    PRINT_DETAIL("  HyperGuard primarily monitors code sections and dispatch tables.");
+    PRINT_DETAIL("  Attacks that only modify kernel data structures (e.g., token");
+    PRINT_DETAIL("  privileges, process attributes) may not be covered by any");
+    PRINT_DETAIL("  extent type. Data-only attacks bypass both PatchGuard and");
+    PRINT_DETAIL("  HyperGuard unless the specific data is explicitly registered.");
+    PRINT_DETAIL("  SKPG_EXTENT_TOKEN_PRIVILEGES (0x100E) partially addresses this");
+    PRINT_DETAIL("  for token manipulation, but coverage is not comprehensive.");
+    printf("\n");
+    PRINT_DETAIL("Scenario D: VBS Downgrade to remove HyperGuard");
+    PRINT_DETAIL("  Replace securekernel.exe with an older version that has weaker");
+    PRINT_DETAIL("  HyperGuard implementation or fewer extent types registered.");
+    PRINT_DETAIL("  CVE-2024-21302 demonstrated this is feasible via Windows Update.");
+
+    PRINT_SECTION("HyperGuard vs PatchGuard Comparison");
+    printf(CLR_BOLD "    %-32s %-20s %-20s" CLR_RESET "\n",
+           "Property", "PatchGuard (KPP)", "HyperGuard (SKPG)");
+    printf(CLR_DIM "    %-32s %-20s %-20s" CLR_RESET "\n",
+           "--------------------------------", "--------------------",
+           "--------------------");
+    printf("    %-32s %-20s %-20s\n",
+           "Execution context", "VTL0 Ring 0", "VTL1 Ring 0");
+    printf("    %-32s %-20s %-20s\n",
+           "Tamper resistance", "Low (same level)", "High (VTL isolation)");
+    printf("    %-32s %-20s %-20s\n",
+           "Code obfuscation", "Heavy", "Minimal (not needed)");
+    printf("    %-32s %-20s %-20s\n",
+           "Timer infrastructure", "VTL0 (hookable)", "VTL1 (inaccessible)");
+    printf("    %-32s %-20s %-20s\n",
+           "Check mechanism", "Hidden in VTL0", "In VTL1 TABLERO section");
+    printf("    %-32s %-20s %-20s\n",
+           "ASLR on context", "Yes (randomized)", "No (fixed address)");
+    printf("    %-32s %-20s %-20s\n",
+           "Bug check on failure", "Yes", "Yes (SECURE_KERNEL_ERROR)");
+    printf("    %-32s %-20s %-20s\n",
+           "Bypass difficulty", "Medium (known techs)", "Very High (needs VTL1)");
+    printf("    %-32s %-20s %-20s\n",
+           "Data-only bypass", "Possible", "Partially mitigated");
 }
 
 
@@ -2403,28 +2581,131 @@ static void phase5_attack_surface_summary(void)
     PRINT_DETAIL("The handler's argument count in SkiSecureArgumentTable");
     PRINT_DETAIL("determines how many parameters are consumed.");
 
+    /* ----- Secure Call Validation Patterns ----- */
+
+    PRINT_SECTION("Secure Call Validation Patterns");
+    PRINT_INFO("How the Secure Kernel validates VTL0-supplied parameters.");
+    PRINT_INFO("Understanding these patterns reveals where validation gaps exist.");
+    PRINT_DETAIL("");
+
+    PRINT_SUBSECTION("Pattern 1: Pointer Probe (ProbeForRead/ProbeForWrite)");
+    PRINT_DETAIL("SK probes user-mode pointers to verify they fall within the");
+    PRINT_DETAIL("expected address range. However, the probe only checks that the");
+    PRINT_DETAIL("pointer is in a valid range at probe time. The pointer or the");
+    PRINT_DETAIL("memory it points to can be changed by VTL0 after the probe.");
+    PRINT_DETAIL("This is the root cause of TOCTOU bugs in the SK.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Pattern 2: Size Bounds Check");
+    PRINT_DETAIL("Many handlers check that size parameters do not exceed a maximum.");
+    PRINT_DETAIL("Pre-CVE-2024-43528 pattern (vulnerable):");
+    PRINT_DETAIL("  v57 = a1;  /* 32-bit, no bounds check */");
+    PRINT_DETAIL("Post-patch pattern (fixed):");
+    PRINT_DETAIL("  v9 = a1 & 0xFFF;  /* Mask to page boundary */");
+    PRINT_DETAIL("  if (v9 + 48 >= 4096) return STATUS_INVALID_PARAMETER;");
+    PRINT_DETAIL("The mask + bounds check pattern is the correct mitigation.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Pattern 3: Handle Validation");
+    PRINT_DETAIL("Secure handles reference VTL1 objects. The SK validates handles");
+    PRINT_DETAIL("by looking them up in the secure object table. Post-secure-pool");
+    PRINT_DETAIL("fix, handles are real kernel object references instead of");
+    PRINT_DETAIL("simple XOR-based cookies. This prevents handle forgery.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Pattern 4: MDL Validation");
+    PRINT_DETAIL("MDL structures from VTL0 must be fully validated:");
+    PRINT_DETAIL("  - ByteCount must not exceed the allocated MDL size");
+    PRINT_DETAIL("  - Page frame numbers (PFNs) must reference valid physical pages");
+    PRINT_DETAIL("  - The MDL flags must be consistent with the requested operation");
+    PRINT_DETAIL("CVE-2020-0917 bypassed ByteCount validation entirely.");
+    PRINT_DETAIL("CVE-2020-0918 exploited insufficient MDL linked-list validation.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Pattern 5: Copy-then-validate (Correct Pattern)");
+    PRINT_DETAIL("The correct pattern for handling VTL0 shared memory:");
+    PRINT_DETAIL("  1. Copy the entire input from shared memory to a local buffer");
+    PRINT_DETAIL("  2. Validate all fields from the local copy");
+    PRINT_DETAIL("  3. Use only the local copy for all subsequent operations");
+    PRINT_DETAIL("This eliminates TOCTOU because VTL0 cannot modify the local copy.");
+    PRINT_DETAIL("The IumCrypto TOCTOU patch applied this pattern: copy pointer to");
+    PRINT_DETAIL("local variable before ProbeForWrite and memmove.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Pattern 6: Type Verification");
+    PRINT_DETAIL("Objects passed from VTL0 include a type field that the SK checks");
+    PRINT_DETAIL("against expected types. This prevents passing a process handle");
+    PRINT_DETAIL("where a thread handle is expected, for example. Type confusion");
+    PRINT_DETAIL("across the VTL boundary has not been publicly exploited but");
+    PRINT_DETAIL("remains a theoretical attack vector.");
+
     /* ----- Information Leaks ----- */
 
-    PRINT_SECTION("Known Information Leaks (VTL1 -> VTL0)");
+    PRINT_SECTION("Known Information Leaks (VTL0-to-VTL1)");
+    PRINT_INFO("8 documented information leaks from VTL1 to VTL0.");
+    PRINT_INFO("These leaks enable exploitation by revealing VTL1 layout.");
+    PRINT_DETAIL("");
 
-    PRINT_SUBSECTION("SEGMENT_HEAP Address Leak [FIXED]");
-    PRINT_DETAIL("The Secure Kernel's segment heap allocated metadata that was");
-    PRINT_DETAIL("readable from VTL0 through shared memory regions. This leaked");
-    PRINT_DETAIL("internal Secure Kernel heap layout to VTL0, aiding exploitation");
-    PRINT_DETAIL("of heap-based vulnerabilities like CVE-2024-43528.");
-    PRINT_DETAIL("Status: Fixed by Microsoft (heap metadata isolation).");
+    printf(CLR_BOLD "    %-4s %-46s %-10s" CLR_RESET "\n",
+           "#", "Leak Vector", "Status");
+    printf(CLR_DIM "    %-4s %-46s %-10s" CLR_RESET "\n",
+           "----", "----------------------------------------------",
+           "----------");
+
+    printf("    " CLR_VALUE "1" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_OK "FIXED" CLR_RESET "\n",
+           "SEGMENT_HEAP in Secure Pool");
+    printf("    " CLR_VALUE "2" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_WARN "UNCLEAR" CLR_RESET "\n",
+           "HEAP_PAGE_SEGMENT structures");
+    printf("    " CLR_VALUE "3" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_BAD "ACTIVE" CLR_RESET "\n",
+           "SK does not use ASLR");
+    printf("    " CLR_VALUE "4" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_BAD "ACTIVE" CLR_RESET "\n",
+           "SkpgContext at fixed address");
+    printf("    " CLR_VALUE "5" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_BAD "ACTIVE" CLR_RESET "\n",
+           "SecureKernel base printed during boot");
+    printf("    " CLR_VALUE "6" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_BAD "ACTIVE" CLR_RESET "\n",
+           "Secure call return values / timing side channel");
+    printf("    " CLR_VALUE "7" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_BAD "ACTIVE" CLR_RESET "\n",
+           "Shared libraries at same PA (iumdll.dll)");
+    printf("    " CLR_VALUE "8" CLR_RESET
+           "    " CLR_HANDLER "%-46s" CLR_RESET
+           " " CLR_WARN "REQUIRES HOST" CLR_RESET "\n",
+           "Parent partition HvGetVirtualProcessorRegisters");
     printf("\n");
 
-    PRINT_SUBSECTION("SkpgContext Fixed Address [ACTIVE]");
-    PRINT_DETAIL("The SkpgContext structure resides at a fixed (non-randomized)");
-    PRINT_DETAIL("virtual address in VTL1. This address can be inferred from");
-    PRINT_DETAIL("the securekernel.exe binary's section layout. Because the");
-    PRINT_DETAIL("Secure Kernel does not use ASLR, this address is deterministic");
-    PRINT_DETAIL("across reboots and identical Windows builds.");
-    PRINT_DETAIL("Impact: Provides a known VTL1 target address for exploitation.");
+    PRINT_SUBSECTION("Leak 1: SEGMENT_HEAP in Secure Pool [FIXED, Build 20161]");
+    PRINT_DETAIL("The Secure Kernel's segment heap (SEGMENT_HEAP structure) was");
+    PRINT_DETAIL("allocated inside the secure pool at a predictable location.");
+    PRINT_DETAIL("VTL0 could read the SEGMENT_HEAP metadata through shared memory");
+    PRINT_DETAIL("regions, which exposed the Secure Kernel's base address.");
+    PRINT_DETAIL("This leak was critical for bootstrapping exploitation of heap");
+    PRINT_DETAIL("vulnerabilities like CVE-2024-43528. Fixed in Windows Build 20161");
+    PRINT_DETAIL("by isolating heap metadata from VTL0-readable shared regions.");
+    PRINT_DETAIL("This was one of three $20,000 bounty findings on the secure pool.");
     printf("\n");
 
-    PRINT_SUBSECTION("Secure Kernel Lacks ASLR [ACTIVE]");
+    PRINT_SUBSECTION("Leak 2: HEAP_PAGE_SEGMENT Structures [UNCLEAR/ACTIVE]");
+    PRINT_DETAIL("HEAP_PAGE_SEGMENT structures within the secure pool may still");
+    PRINT_DETAIL("leak the secure pool's virtual address to VTL0. The status of");
+    PRINT_DETAIL("this leak is unclear; it may still be active on current builds.");
+    PRINT_DETAIL("If active, it provides VTL0 with the base address of the secure");
+    PRINT_DETAIL("pool, defeating the purpose of the SEGMENT_HEAP fix.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 3: Secure Kernel Lacks ASLR [ACTIVE]");
     PRINT_DETAIL("securekernel.exe does not apply Address Space Layout Randomization.");
     PRINT_DETAIL("All Secure Kernel code and data addresses are deterministic for a");
     PRINT_DETAIL("given Windows build. This means:");
@@ -2432,24 +2713,135 @@ static void phase5_attack_surface_summary(void)
     PRINT_DETAIL("  - SkpgContext is at a known address");
     PRINT_DETAIL("  - All handler functions are at known addresses");
     PRINT_DETAIL("  - Gadgets for ROP/JOP are at known addresses");
-    PRINT_DETAIL("This significantly reduces the difficulty of exploitation.");
+    PRINT_DETAIL("Many internal VTL1 addresses become deterministic once the build");
+    PRINT_DETAIL("number is known. This significantly reduces exploitation difficulty.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 4: SkpgContext Fixed Address [ACTIVE]");
+    PRINT_DETAIL("The SkpgContext structure resides at a fixed (non-randomized)");
+    PRINT_DETAIL("virtual address in VTL1. This address can be inferred from");
+    PRINT_DETAIL("the securekernel.exe binary's section layout. Because the");
+    PRINT_DETAIL("Secure Kernel does not use ASLR, this address is deterministic");
+    PRINT_DETAIL("across reboots and identical Windows builds.");
+    PRINT_DETAIL("SkpgContext contains high-value function pointers:");
+    PRINT_DETAIL("  - TimerRoutine (offset 0x250): HyperGuard periodic check entry");
+    PRINT_DETAIL("  - RuntimeCheckRoutine (offset 0x268): on-demand check entry");
+    PRINT_DETAIL("Overwriting these pointers would redirect HyperGuard execution.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 5: SecureKernel Base Printed During Boot [ACTIVE]");
+    PRINT_DETAIL("The EFI boot loader prints the Secure Kernel base address to");
+    PRINT_DETAIL("debug output during the boot process. This information is visible");
+    PRINT_DETAIL("in EFI debug logs and serial console output. Combined with the");
+    PRINT_DETAIL("lack of ASLR, this confirms the exact mapping address of");
+    PRINT_DETAIL("securekernel.exe in VTL1 for the current boot session.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 6: Secure Call Return Values / Timing [ACTIVE]");
+    PRINT_DETAIL("VTL0 can observe the return values and execution timing of");
+    PRINT_DETAIL("secure service calls. This creates a side channel that leaks");
+    PRINT_DETAIL("information about VTL1 internal state:");
+    PRINT_DETAIL("  - Return status codes reveal which code paths were taken");
+    PRINT_DETAIL("  - Timing differences reveal branch decisions and data sizes");
+    PRINT_DETAIL("  - Error codes from invalid parameters map internal validation");
+    PRINT_DETAIL("This is an inherent side channel in the SSCN call interface.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 7: Shared Libraries at Same PA (iumdll.dll) [ACTIVE]");
+    PRINT_DETAIL("iumdll.dll (the IUM version of ntdll.dll) is loaded at the same");
+    PRINT_DETAIL("physical address in both VTL0 and VTL1. Because VTL0 can read");
+    PRINT_DETAIL("its own copy and the physical pages are shared, VTL0 knows the");
+    PRINT_DETAIL("exact code layout of iumdll.dll as it exists in VTL1 trustlet");
+    PRINT_DETAIL("processes. This provides gadget addresses for ROP chains.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Leak 8: Parent Partition HvGetVirtualProcessorRegisters [HOST ACCESS]");
+    PRINT_DETAIL("From the parent (host) partition, the hypercall");
+    PRINT_DETAIL("HvGetVirtualProcessorRegisters can read VTL1 register state.");
+    PRINT_DETAIL("This requires host-level access (Type 1 hypervisor host or");
+    PRINT_DETAIL("management OS). It leaks VTL1 instruction pointer, stack pointer,");
+    PRINT_DETAIL("and general-purpose register values. Primarily useful for");
+    PRINT_DETAIL("research and debugging rather than a practical exploit path.");
 
     /* ----- Secure Pool ----- */
 
-    PRINT_SECTION("Secure Pool");
+    PRINT_SECTION("Secure Pool Architecture");
     PRINT_INFO("The Secure Pool is the VTL1 heap used for dynamic allocations");
-    PRINT_INFO("within the Secure Kernel.");
+    PRINT_INFO("within the Secure Kernel. It has a fixed, deterministic layout.");
     PRINT_DETAIL("");
     PRINT_LABEL("  Fixed base address:", "0xFFFF9B0000000000");
-    PRINT_LABEL("  Maximum capacity:", "256 GB");
+    PRINT_LABEL("  Maximum capacity:", "256 GB (SK clamps 512 GB requests to 256 GB)");
     PRINT_LABEL("  Pool header size:", "0x10 bytes (SK_SECURE_POOL_HEADER)");
+    PRINT_LABEL("  Heap implementation:", "SEGMENT_HEAP (Windows segment heap)");
     PRINT_DETAIL("");
-    PRINT_INFO("SK_SECURE_POOL_HEADER layout (0x10 bytes):");
-    PRINT_LABEL("  Offset 0x00 (ULONG)", "Pool tag (4-byte ASCII tag)");
-    PRINT_LABEL("  Offset 0x04 (ULONG)", "Block size (in pool units)");
-    PRINT_LABEL("  Offset 0x08 (ULONG)", "Previous block size");
-    PRINT_LABEL("  Offset 0x0C (ULONG)", "Pool type / flags");
+
+    PRINT_SUBSECTION("SK_SECURE_POOL_HEADER Structure (0x10 bytes)");
+    printf(CLR_BOLD "    %-20s %-12s %s" CLR_RESET "\n",
+           "Offset", "Size", "Field");
+    printf(CLR_DIM "    %-20s %-12s %s" CLR_RESET "\n",
+           "--------------------", "------------",
+           "--------------------------------------------");
+    PRINT_LABEL("  Offset 0x00", "ULONG64  Signature (cookie XOR tag XOR handle)");
+    PRINT_LABEL("  Offset 0x08", "ULONG    Flags");
+    PRINT_LABEL("  Offset 0x0C", "ULONG    Reserved / alignment padding");
     PRINT_DETAIL("");
+    PRINT_INFO("Signature field: XOR of three values:");
+    PRINT_DETAIL("  Signature = SecurePoolCookie XOR PoolTag XOR SecureHandle");
+    PRINT_DETAIL("  This provides a weak integrity check on pool allocations.");
+    PRINT_DETAIL("  If the cookie value is known, the signature can be forged.");
+    PRINT_DETAIL("");
+    PRINT_INFO("Flags field (bitmask):");
+    PRINT_LABEL("  FREEABLE (0x1)", "Allocation can be freed via secure free call");
+    PRINT_LABEL("  MODIFIABLE (0x2)", "Allocation contents can be modified from VTL0");
+    PRINT_DETAIL("");
+
+    PRINT_SUBSECTION("Three Secure Pool Design Flaws (All Fixed, $20K Bounty Each)");
+    printf("\n");
+    printf(CLR_CVE "    Flaw 1: SEGMENT_HEAP Address Leak" CLR_RESET "\n");
+    PRINT_DETAIL("  SEGMENT_HEAP metadata in the secure pool exposed the SK base");
+    PRINT_DETAIL("  address to VTL0. Fixed in Build 20161 by isolating metadata.");
+    printf("\n");
+    printf(CLR_CVE "    Flaw 2: Forgeable Secure Handle" CLR_RESET "\n");
+    PRINT_DETAIL("  The secure handle used in pool operations could be forged by");
+    PRINT_DETAIL("  VTL0 because the handle generation was predictable. This allowed");
+    PRINT_DETAIL("  VTL0 to construct valid-looking handles for arbitrary operations");
+    PRINT_DETAIL("  on secure pool allocations it should not have access to.");
+    printf("\n");
+    printf(CLR_CVE "    Flaw 3: Forgeable Pool Header" CLR_RESET "\n");
+    PRINT_DETAIL("  The SK_SECURE_POOL_HEADER could be forged by an attacker who");
+    PRINT_DETAIL("  knew the cookie value. Since the signature is a simple XOR of");
+    PRINT_DETAIL("  cookie, tag, and handle, knowing any two lets you compute the");
+    PRINT_DETAIL("  third, allowing construction of valid pool headers.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Current Secure Pool Mitigations");
+    PRINT_OK("Bitmap tracking: pool allocations now tracked via bitmap");
+    PRINT_OK("Real SK object handles: handles are proper kernel objects");
+    PRINT_DETAIL("  These mitigations replace the simple XOR-based integrity scheme");
+    PRINT_DETAIL("  with real object tracking and bitmap-based allocation management.");
+    printf("\n");
+    PRINT_WARN("VTL0 can still READ secure pool allocation contents");
+    PRINT_DETAIL("  VTL0 has read access to the physical pages backing secure pool");
+    PRINT_DETAIL("  allocations. Only write access is restricted by VTL1 SLAT/EPT.");
+    PRINT_DETAIL("  This means VTL0 can observe secure pool layout, allocation");
+    PRINT_DETAIL("  patterns, and potentially sensitive data stored in the pool.");
+    printf("\n");
+
+    PRINT_SUBSECTION("KDP Pool Transition (Windows 26H2)");
+    PRINT_INFO("Upcoming transition to Kernel Data Protection (KDP) Pool.");
+    PRINT_DETAIL("Windows 26H2 introduces a .KDPRO section in ntoskrnl.exe,");
+    PRINT_DETAIL("which is a SLAT-enforced read-only data region at VTL1 level.");
+    PRINT_DETAIL("Key protections moving to KDP Pool:");
+    PRINT_DETAIL("  - Security Identifiers (SIDs)");
+    PRINT_DETAIL("  - Token privileges");
+    PRINT_DETAIL("  - Other security-sensitive kernel data structures");
+    PRINT_DETAIL("The .KDPRO section pages are marked read-only by VTL1 SLAT/EPT,");
+    PRINT_DETAIL("preventing even a compromised VTL0 kernel from modifying them.");
+    PRINT_DETAIL("This is an evolution of the existing KDP mechanism, extending");
+    PRINT_DETAIL("protection from individual variables to entire pool regions.");
+    printf("\n");
+
+    PRINT_SUBSECTION("Secure Pool Attack Implications");
     PRINT_INFO("Attack implications:");
     PRINT_DETAIL("1. Fixed base: No ASLR on pool allocations");
     PRINT_DETAIL("2. Deterministic layout for a given allocation sequence");
@@ -2458,32 +2850,52 @@ static void phase5_attack_surface_summary(void)
     PRINT_DETAIL("4. 0x10-byte header is simpler than VTL0's POOL_HEADER,");
     PRINT_DETAIL("   fewer integrity checks on pool metadata");
     PRINT_DETAIL("5. Pool tag is unprotected; can be forged after overflow");
+    PRINT_DETAIL("6. VTL0 read access enables heap grooming observation");
+    PRINT_DETAIL("7. Post-26H2: KDP Pool will make certain data-only attacks");
+    PRINT_DETAIL("   impossible even with VTL0 kernel arbitrary write");
 
     /* ----- Research Tools ----- */
 
-    PRINT_SECTION("Research Tools");
+    PRINT_SECTION("Research Tools Reference");
 
-    PRINT_SUBSECTION("SkBridge");
+    PRINT_SUBSECTION("SkBridge (Jagt, Radboud University)");
     PRINT_INFO("Custom kernel driver that sends arbitrary secure service calls");
     PRINT_INFO("to the Secure Kernel from VTL0.");
     PRINT_DETAIL("Usage: Craft SECURE_CALL_ARGS, invoke via IOCTL");
     PRINT_DETAIL("Purpose: Fuzz SSCN handlers, test parameter validation");
     PRINT_DETAIL("Risk: Can trigger Secure Kernel bug checks on malformed input");
-    PRINT_DETAIL("Source: Custom research tool (not publicly released)");
+    PRINT_DETAIL("Source: Developed for 'Into The Fog' research (2025)");
+    PRINT_DETAIL("");
+    PRINT_INFO("Field descriptor options for SSCN argument encoding:");
+    PRINT_DETAIL("  MDL descriptor:          Wraps a parameter as an MDL structure");
+    PRINT_DETAIL("                           (Memory Descriptor List) for memory mapping");
+    PRINT_DETAIL("  PID-to-process descriptor: Converts a process ID to an EPROCESS");
+    PRINT_DETAIL("                           pointer for process-targeted SSCNs");
+    PRINT_DETAIL("  VA-to-PFN descriptor:    Converts a virtual address to a Page Frame");
+    PRINT_DETAIL("                           Number for physical memory operations");
+    PRINT_DETAIL("These descriptors automate the complex parameter marshaling that");
+    PRINT_DETAIL("many SSCN handlers expect, simplifying targeted testing.");
     printf("\n");
 
-    PRINT_SUBSECTION("Vtl1Mon");
-    PRINT_INFO("VTL1 call tracer that hooks VslpEnterIumSecureMode to log");
-    PRINT_INFO("all secure service calls with parameters.");
-    PRINT_DETAIL("Usage: Load as a kernel driver, monitors VTL0-to-VTL1 transitions");
-    PRINT_DETAIL("Captures: SSCN, operation type, parameter values, return status");
-    PRINT_DETAIL("Purpose: Profile the VTL0-to-VTL1 call interface during normal use");
-    PRINT_DETAIL("Source: Research tool for secure call analysis");
+    PRINT_SUBSECTION("Vtl1Mon (ETW-based Tracing)");
+    PRINT_INFO("ETW-based tracer for secure service calls that captures");
+    PRINT_INFO("VTL0-to-VTL1 transitions via enter/exit events.");
+    PRINT_DETAIL("Mechanism: Uses ETW (Event Tracing for Windows) provider to");
+    PRINT_DETAIL("  instrument VslpEnterIumSecureMode entry and exit points.");
+    PRINT_DETAIL("Events captured:");
+    PRINT_DETAIL("  - Secure call enter: SSCN, operation type, parameter values");
+    PRINT_DETAIL("  - Secure call exit:  return status, duration, output parameters");
+    PRINT_DETAIL("Purpose: Profile the VTL0-to-VTL1 call interface during normal use,");
+    PRINT_DETAIL("  identify call frequency patterns, and find unusual parameter values.");
+    PRINT_DETAIL("Advantage: ETW-based approach is less intrusive than hooking and");
+    PRINT_DETAIL("  integrates with standard Windows tracing infrastructure.");
     printf("\n");
 
     PRINT_SUBSECTION("LiveCloudKd (Introsec / Comae)");
     PRINT_INFO("Hyper-V virtual machine introspection tool that can read");
     PRINT_INFO("VTL1 memory from the host partition.");
+    PRINT_DETAIL("Performance: approximately 1000x faster than LiveKd for host-side");
+    PRINT_DETAIL("  Secure Kernel debugging. Direct memory access vs. debugger protocol.");
     PRINT_DETAIL("Usage: Requires host-level access (parent partition or Type 1)");
     PRINT_DETAIL("Capabilities:");
     PRINT_DETAIL("  - Read securekernel.exe memory in VTL1");
@@ -2494,12 +2906,89 @@ static void phase5_attack_surface_summary(void)
     PRINT_DETAIL("Source: github.com/introsec/LiveCloudKd (open source)");
     printf("\n");
 
+    PRINT_SUBSECTION("dor00tkit hvext (Hypervisor Debugging Extension)");
+    PRINT_INFO("Hypervisor-level debugging extension for Hyper-V research.");
+    PRINT_DETAIL("Capabilities:");
+    PRINT_DETAIL("  - VMCALL breakpoints: break on specific VMCALL invocations");
+    PRINT_DETAIL("  - SSCN parsing: decode and display secure service call arguments");
+    PRINT_DETAIL("  - Hypervisor memory inspection: read hvix64.exe/hvax64.exe state");
+    PRINT_DETAIL("  - VTL context switching: observe VTL0 <-> VTL1 transitions");
+    PRINT_DETAIL("Usage: Loaded as a hypervisor debugging extension, requires nested");
+    PRINT_DETAIL("  virtualization or hardware debugger access.");
+    PRINT_DETAIL("Value: Provides visibility below the Secure Kernel level, into the");
+    PRINT_DETAIL("  hypervisor dispatch path that routes VMCALL to SK handlers.");
+    PRINT_DETAIL("Source: github.com/tandasat/hvext (open source)");
+    printf("\n");
+
+    PRINT_SUBSECTION("Hyperseed (Microsoft Internal Fuzzer)");
+    PRINT_INFO("Microsoft's internal fuzzer for the Secure Kernel interface.");
+    PRINT_DETAIL("Coverage: Fuzzes SSCN handlers via crafted SECURE_CALL_ARGS");
+    PRINT_DETAIL("Track record: Found approximately 10 vulnerabilities in roughly");
+    PRINT_DETAIL("  2 weeks of execution. This demonstrates the relatively thin");
+    PRINT_DETAIL("  input validation on many SSCN handlers.");
+    PRINT_DETAIL("Status: Internal Microsoft tool, not publicly available.");
+    PRINT_DETAIL("Implication: The high bug yield suggests that additional");
+    PRINT_DETAIL("  undiscovered vulnerabilities likely exist in less-tested SSCNs.");
+    printf("\n");
+
     PRINT_SUBSECTION("WinDbg with Secure Kernel Debugging");
     PRINT_INFO("WinDbg supports Secure Kernel debugging with the -ske flag.");
     PRINT_DETAIL("Requirements: Kernel debugging enabled + Secure Boot off");
     PRINT_DETAIL("Or: bcdedit /set {default} ske on (Secure Kernel Debugging)");
     PRINT_DETAIL("Provides: Full symbolic debugging of securekernel.exe");
     PRINT_DETAIL("Limitation: Enabling SK debugging weakens VBS security posture");
+
+    /* ----- SK Function Prefix Guide ----- */
+
+    PRINT_SECTION("Secure Kernel Function Prefix Guide");
+    PRINT_INFO("securekernel.exe uses systematic function name prefixes to");
+    PRINT_INFO("indicate the subsystem and scope of each function.");
+    PRINT_DETAIL("");
+
+    printf(CLR_BOLD "    %-12s %-20s %s" CLR_RESET "\n",
+           "Prefix", "Full Name", "Subsystem / Scope");
+    printf(CLR_DIM "    %-12s %-20s %s" CLR_RESET "\n",
+           "------------", "--------------------",
+           "--------------------------------------------");
+
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Sk", "Secure Kernel", "General SK functions (top-level APIs)");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Ske", "SK Executive", "Executive-layer functions (process/thread mgmt)");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Ski", "SK Internal", "Internal implementation functions (not exported)");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skmm", "SK Memory Manager", "Memory management (pages, sections, mapping)");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skmi", "SK Memory Internal", "Internal memory manager helpers");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skob", "SK Object Manager", "Object handle and lifetime management");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skps", "SK Process", "Process and thread state management");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skpg", "SK Patch Guard", "HyperGuard (SKPG) integrity checking");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skhal", "SK HAL", "Hardware Abstraction Layer for VTL1");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Ium", "IUM", "Isolated User Mode (trustlet) support");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Shvl", "Secure HV Layer", "Secure hypervisor interface layer");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Nk", "New Kernel", "New kernel components / modern subsystems");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skp", "SK Private", "Private helper functions (internal use)");
+    printf("    " CLR_VALUE "%-12s" CLR_RESET
+           " %-20s %s\n", "Skpsp", "SK Process Private", "Private process subsystem helpers");
+    PRINT_DETAIL("");
+    PRINT_INFO("Naming convention: <Subsystem><Verb><Object>");
+    PRINT_DETAIL("Example: SkmmMapMdl = SK Memory Manager, Map, MDL");
+    PRINT_DETAIL("Example: SkpgVerifyExtentIntegrity = SK PatchGuard, Verify, Extent");
+    PRINT_DETAIL("Example: SkpspTlsReplaceVector = SK Process Private, TLS Replace Vector");
+    PRINT_DETAIL("");
+    PRINT_INFO("Research value: The prefix immediately tells you which subsystem");
+    PRINT_INFO("owns a function and whether it is public (Sk), executive (Ske),");
+    PRINT_INFO("or internal/private (Ski/Skp/Skmi). Internal functions are more");
+    PRINT_INFO("likely to have weaker validation since they assume trusted callers.");
 
     /* ----- Overall Attack Surface Assessment ----- */
 
@@ -2552,16 +3041,119 @@ static void phase5_attack_surface_summary(void)
     PRINT_OK("Code Integrity: skci.dll validates all images loaded into VTL1");
     PRINT_OK("TABLERO section: Dispatch tables are read-only from VTL0");
     PRINT_OK("Hypervisor enforcement: SLAT/EPT permissions are hardware-enforced");
+    PRINT_OK("Secure pool hardening: Bitmap tracking + real object handles");
+    PRINT_OK("KDP Pool (26H2): SLAT-enforced read-only for SIDs/privileges");
     printf("\n");
 
     PRINT_SUBSECTION("Defensive Weaknesses");
     PRINT_BAD("No ASLR: All SK addresses are deterministic per build");
-    PRINT_BAD("Fixed Secure Pool: Heap layout is predictable");
+    PRINT_BAD("Fixed Secure Pool: Heap layout is predictable at 0xFFFF9B0000000000");
     PRINT_BAD("TOCTOU-prone interface: Shared memory read patterns are risky");
     PRINT_BAD("Simple pool headers: 0x10-byte header with limited integrity checks");
     PRINT_BAD("SkpgContext at fixed address: Known HyperGuard state location");
+    PRINT_BAD("VTL0 read access to secure pool contents still permitted");
+    PRINT_BAD("No ASLR even on boot: EFI loader prints SK base address");
+    PRINT_BAD("iumdll.dll shared PA: VTL1 library layout exposed to VTL0");
     PRINT_WARN("Trust boundary: 156 call sites = 156 potential entry points");
     PRINT_WARN("SKPG check interval: Window between modification and detection");
+    PRINT_WARN("HEAP_PAGE_SEGMENT leak status unclear on current builds");
+    PRINT_WARN("Hyperseed found ~10 bugs in ~2 weeks, suggesting more exist");
+
+    /* ----- Secure Kernel Hardening Timeline ----- */
+
+    PRINT_SECTION("Secure Kernel Hardening Timeline");
+    PRINT_INFO("Key defensive improvements to the Secure Kernel over time:");
+    PRINT_DETAIL("");
+
+    printf(CLR_BOLD "    %-16s %s" CLR_RESET "\n", "Build/Date", "Improvement");
+    printf(CLR_DIM "    %-16s %s" CLR_RESET "\n",
+           "----------------", "----------------------------------------------------");
+    printf("    %-16s %s\n", "April 2020",
+           "CVE-2020-0917/0918: MDL and buffer validation fixes");
+    printf("    %-16s %s\n", "Build 20161",
+           "SEGMENT_HEAP leak fixed (heap metadata isolation)");
+    printf("    %-16s %s\n", "Build 20161",
+           "Secure pool handle forgery fixed (real SK object handles)");
+    printf("    %-16s %s\n", "Build 20161",
+           "Secure pool header forgery fixed (bitmap tracking)");
+    printf("    %-16s %s\n", "August 2024",
+           "CVE-2024-21302: Windows Downdate fix (version validation)");
+    printf("    %-16s %s\n", "August 2024",
+           "CVE-2024-38106: VslGetSetSecureContext race fix");
+    printf("    %-16s %s\n", "October 2024",
+           "CVE-2024-43528: SkmmRegisterFailureLog bounds check");
+    printf("    %-16s %s\n", "Unknown",
+           "IumCrypto TOCTOU: ProbeForWrite/memmove double-fetch fix");
+    printf("    %-16s %s\n", "Windows 26H2",
+           "KDP Pool: .KDPRO section with SLAT-enforced read-only");
+    printf("    " CLR_BAD "%-16s %s" CLR_RESET "\n", "STILL PENDING",
+           "SkpspTlsReplaceVector TOCTOU (unpatched as of Jagt thesis)");
+    printf("    " CLR_BAD "%-16s %s" CLR_RESET "\n", "STILL PENDING",
+           "Secure Kernel ASLR (no randomization of SK addresses)");
+    printf("    " CLR_BAD "%-16s %s" CLR_RESET "\n", "STILL PENDING",
+           "Secure Pool address randomization");
+    printf("    " CLR_BAD "%-16s %s" CLR_RESET "\n", "STILL PENDING",
+           "SkpgContext address randomization");
+
+    /* ----- Future Research Directions ----- */
+
+    PRINT_SECTION("Future Research Directions");
+    PRINT_INFO("Priority areas for continued Secure Kernel security research:");
+    printf("\n");
+
+    printf(CLR_BOLD "    1. Untested SSCN Handlers" CLR_RESET "\n");
+    PRINT_DETAIL("   255+ VTL0-to-SK handlers and 16 IUM-to-SK handlers exist.");
+    PRINT_DETAIL("   Hyperseed found ~10 bugs in ~2 weeks targeting a subset.");
+    PRINT_DETAIL("   Many handlers (especially in the 100-230 range) have received");
+    PRINT_DETAIL("   minimal public security analysis. Systematic fuzzing of all");
+    PRINT_DETAIL("   handlers with SkBridge-style tooling is a high-yield approach.");
+    printf("\n");
+
+    printf(CLR_BOLD "    2. TOCTOU Pattern Audit" CLR_RESET "\n");
+    PRINT_DETAIL("   Two TOCTOU bugs have been found (IumCrypto and SkpspTlsReplaceVector).");
+    PRINT_DETAIL("   The pattern (read shared memory, validate, read again) may exist");
+    PRINT_DETAIL("   in other SSCN handlers. A systematic audit of all handlers that");
+    PRINT_DETAIL("   read from VTL0 shared memory should check for double-fetch patterns.");
+    PRINT_DETAIL("   Tools: Static analysis to find multiple reads from the same");
+    PRINT_DETAIL("   VTL0-mapped address without an intervening local copy.");
+    printf("\n");
+
+    printf(CLR_BOLD "    3. Enclave-Reachable Attack Surface" CLR_RESET "\n");
+    PRINT_DETAIL("   VBS Enclaves can reach IumCrypto (and potentially other IUM");
+    PRINT_DETAIL("   syscalls) via EnclaveSealData/EnclaveUnsealData. The enclave");
+    PRINT_DETAIL("   attack surface into the SK is less studied than VTL0-to-VTL1.");
+    PRINT_DETAIL("   Map all IUM syscalls reachable from enclaves vs. trustlets.");
+    printf("\n");
+
+    printf(CLR_BOLD "    4. Data-Only Attacks Against KDP" CLR_RESET "\n");
+    PRINT_DETAIL("   KDP Pool (26H2) moves SIDs and privileges to read-only memory.");
+    PRINT_DETAIL("   Research whether data-only attacks exist that modify OTHER");
+    PRINT_DETAIL("   security-critical data not yet covered by KDP (ACLs, security");
+    PRINT_DETAIL("   descriptors, audit policies, callback registrations, etc.).");
+    printf("\n");
+
+    printf(CLR_BOLD "    5. Secure Pool Read Side Channel" CLR_RESET "\n");
+    PRINT_DETAIL("   VTL0 retains read access to secure pool allocations.");
+    PRINT_DETAIL("   This enables observation of allocation patterns, timing,");
+    PRINT_DETAIL("   and content. Research whether this read access can be");
+    PRINT_DETAIL("   leveraged for practical attacks (heap layout disclosure,");
+    PRINT_DETAIL("   key material extraction from crypto operations, etc.).");
+    printf("\n");
+
+    printf(CLR_BOLD "    6. EFI Runtime Attack Surface" CLR_RESET "\n");
+    PRINT_DETAIL("   SSCN 232-240 bridge VTL1 to UEFI runtime services.");
+    PRINT_DETAIL("   These calls transition to firmware privilege level.");
+    PRINT_DETAIL("   Vulnerabilities in vendor UEFI implementations could be");
+    PRINT_DETAIL("   reachable through this VTL1 EFI bridge, potentially");
+    PRINT_DETAIL("   enabling hypervisor-level compromise via firmware bugs.");
+    printf("\n");
+
+    printf(CLR_BOLD "    7. Cross-VTL Timing Analysis" CLR_RESET "\n");
+    PRINT_DETAIL("   Secure call return timing from VTL1 creates a measurable");
+    PRINT_DETAIL("   side channel. Research whether timing differences can");
+    PRINT_DETAIL("   distinguish code paths, reveal data sizes, or leak");
+    PRINT_DETAIL("   information about VTL1 internal state with practical");
+    PRINT_DETAIL("   precision. Covert channel capacity estimation.");
 }
 
 

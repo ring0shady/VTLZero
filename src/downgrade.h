@@ -19,9 +19,9 @@ extern "C" {
  * vtlzero_downgrade_assess
  *
  * Performs comprehensive VBS downgrade attack detection and
- * disablement feasibility assessment across six phases.
+ * disablement feasibility assessment across eight phases.
  *
- * Six-phase analysis:
+ * Eight-phase analysis:
  *
  *   Phase 1 - VBS Configuration Integrity
  *     - Queries Win32_DeviceGuard WMI class (via registry fallback)
@@ -53,6 +53,16 @@ extern "C" {
  *       for DSE bypass revival)
  *     - Verifies SecureKernel.exe and skci.dll integrity
  *     - Checks for unsigned poqexec.exe in non-standard paths
+ *     Sub-phase: KVC/BootBypass Detection
+ *     - Checks BootExecute registry for non-standard native apps
+ *     - Detects skci.dll rename artifacts (KVC HVCI bypass)
+ *     - Checks RunOnce entries that restore skci.dll
+ *     - SeCiCallbacks redirection indicators via CI failure events
+ *     Sub-phase: Download More RAM Detection (CVE-2026-23670)
+ *     - Checks for removememory BCD option
+ *     - Verifies Secure Boot blocks SPD-based attack
+ *     - Reports SPD write-protection status guidance
+ *     - Analyzes physical vs. OS-visible memory discrepancy
  *
  *   Phase 4 - BlackLotus Bootkit Indicators (CVE-2022-21894)
  *     - Checks EFI System Partition for grubx64.efi, bootload.efi,
@@ -64,6 +74,15 @@ extern "C" {
  *     - Checks WdBoot.sys and WdFilter.sys entry point integrity
  *     - Checks HVCI registry for unexpected Enabled=0
  *     - Checks for outbound port 80 connections from winlogon.exe
+ *     Sub-phase: EFI System Partition Enhanced Scan
+ *     - Scans for non-Microsoft-signed .efi files on ESP
+ *     - Checks for custom BCD stores and BCDR backups
+ *     - Verifies bootmgfw.efi integrity and lock status
+ *     Sub-phase: Defender Integrity Checks
+ *     - WdBoot.sys PE entry point analysis (RET = patched)
+ *     - WdFilter.sys PE entry point analysis
+ *     - MsMpEng.exe token privilege count (SE_PRIVILEGE_REMOVED)
+ *     - WinDefend service status and start type check
  *
  *   Phase 5 - KB5042562 Rollback Protection Assessment
  *     - Checks if SkuSiPolicy.p7b is deployed on the EFI System
@@ -89,6 +108,27 @@ extern "C" {
  *          indicators
  *     Outputs a summary table: Method | Reboot Required |
  *       Works with UEFI Lock | Works with Mandatory+Lock
+ *
+ *   Phase 7 - BTR Reforged Detection
+ *     (Check Point research, Black Hat USA 2026 / DEF CON 34)
+ *     - Scans boot driver registry for unknown Boot Bus Extender
+ *       group entries (BTR.sys uses Start=0 boot-start)
+ *     - Checks for Alternate Data Streams on Defender binaries
+ *       (RC4-encrypted BTR config blobs)
+ *     - Correlates Sysmon EventID 6 (driver load), 15 (ADS
+ *       creation), 23 (file delete during boot)
+ *     - Advisory: BTR.sys present on every Windows system,
+ *       Defender's own driver can delete security software during
+ *       3.5-minute boot window, no CVE, no patch planned
+ *
+ *   Phase 8 - Secure Boot Bypass Catalog
+ *     - CVE-2022-21894 (Baton Drop): checks DBX for revocation
+ *       entries of vulnerable bootloaders
+ *     - CVE-2023-24932: mitigation deployment check
+ *     - DBX revocation list currency (size-based staleness check)
+ *     - BootHole/GRUB2 vulnerable shim scan on ESP
+ *     - MeasuredBoot component count analysis (BlackLotus adds
+ *       grubx64.efi + modified winload.efi)
  *
  * Output is written to stdout using the VTLZero output module
  * (print_header, print_status, print_finding, print_table_*).

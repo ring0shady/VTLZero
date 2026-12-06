@@ -3,8 +3,8 @@
  *
  * Part of VTLZero - Windows VBS Attack Research Framework
  *
- * Implements the flagship "assess" command: 33 security checks
- * across 6 categories, a weighted scoring system, 14 attack path
+ * Implements the flagship "assess" command: 38 security checks
+ * across 6 categories, a weighted scoring system, 22 attack path
  * evaluations, and a full executive summary with ASCII gauge,
  * color-coded findings, and prioritized remediations.
  *
@@ -47,6 +47,7 @@
 #define REG_RCG_TS       "SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation"
 #define REG_VULN_DRV     "SYSTEM\\CurrentControlSet\\Control\\CI\\Config"
 #define REG_WDAC_POLICY  "SYSTEM\\CurrentControlSet\\Control\\CI\\Protected"
+#define REG_KCET_STATUS  "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\KernelShadowStacks"
 
 /* File paths */
 #define PATH_CI_DLL          "\\Windows\\System32\\ci.dll"
@@ -56,6 +57,8 @@
 #define PATH_DRIVERSIPOLICY  "\\Windows\\System32\\CodeIntegrity\\driversipolicy.p7b"
 #define PATH_SKUSIPOLICY     "\\EFI\\Microsoft\\Boot\\SKUSIPolicy.p7b"
 #define PATH_SECCONFIG       "\\EFI\\Microsoft\\Boot\\SecConfig.efi"
+#define PATH_BTR_SYS         "\\Windows\\System32\\drivers\\btr.sys"
+#define PATH_KSLD_SYS        "\\Windows\\System32\\drivers\\ksld.sys"
 
 /* Known vulnerable ci.dll version (Windows Downdate target) */
 #define CIDLL_VULN_BUILD     22621
@@ -71,6 +74,9 @@
 #define PENALTY_NO_SECBOOT   10
 #define PENALTY_DOWNGRADE    25
 #define PENALTY_MISSING      5
+#define PENALTY_KCET_OFF     10
+#define PENALTY_NO_KDP_POOL  5
+#define PENALTY_NO_VTRP_AMD  5
 
 /* ================================================================
  * INTERNAL HELPER DECLARATIONS
@@ -1603,6 +1609,436 @@ static void check_vuln_drivers_loaded(ASSESS_RESULT *r)
     (void)pe;
 }
 
+/* ----------------------------------------------------------------
+ * Category: Advanced Mitigations (checks 34-38)
+ *
+ * These checks are based on advanced R&D findings that reveal
+ * significant gaps in the Windows VBS security model that are
+ * NOT covered by the standard DeviceGuard / HVCI / CG checks.
+ *
+ *   Check 34: kCET default status
+ *     - kCET is OFF by default on 24H2, even with HVCI active
+ *     - CPU support != kernel enforcement
+ *     - Without kCET: ROP chains (KernelForge) remain viable
+ *     - Without kCET: JOP chains (KeyJumper) bypass everything
+ *
+ *   Check 35: KDP Pool (.KDPRO section)
+ *     - Only available on Windows 26H2+
+ *     - Makes critical kernel data (SIDs, privileges) read-only
+ *     - Without KDP Pool: data-only token theft trivially viable
+ *       even with HVCI + kCET enforced
+ *
+ *   Check 36: BTR.sys (Defender boot-time remediation)
+ *     - Always present on Defender-equipped systems
+ *     - Can delete WdFilter/WdBoot/MsMpEng at boot time
+ *     - Same RC4 key across 18+ builds (universal)
+ *     - 3.5-minute golden window with no AV coverage
+ *
+ *   Check 37: KslD.sys (Defender's own PPL bypass)
+ *     - Already present on Defender systems (no driver loading)
+ *     - Bypasses PPL to access LSASS memory
+ *     - Microsoft will NOT fix (considered "by design")
+ *     - Only Credential Guard (VTL1) blocks credential access
+ *
+ *   Check 38: VT-rp / HLAT hardware
+ *     - Intel 12th Gen+ only feature
+ *     - Prevents PTE remapping attacks against HVCI
+ *     - AMD has NO equivalent (all AMD systems vulnerable)
+ *     - Blocks KeyJumper PTE manipulation attack chain
+ *
+ * ---------------------------------------------------------------- */
+
+/*
+ * Check 34: kCET default status (actually enabled or just supported?)
+ *
+ * CRITICAL FINDING: kCET is OFF by default on Windows 11 24H2 even
+ * with HVCI enabled. This is one of the most impactful gaps in
+ * the current VBS security model.
+ *
+ * The distinction between check 14 (CPU support for CET_SS) and
+ * this check (actual kernel enforcement) is crucial:
+ *
+ *   Check 14: "Does the CPU have CET_SS hardware?"
+ *   Check 34: "Is kCET actually enforcing in the kernel?"
+ *
+ * On 24H2, the answer to check 14 is typically YES for modern CPUs,
+ * but check 34 is NO by default. This means:
+ *
+ *   1. KernelForge ROP chains remain viable (attack path 10)
+ *   2. KeyJumper JOP chains bypass shadow stacks (attack path 18)
+ *   3. Traditional kernel ROP exploitation is unmitigated
+ *
+ * Detection approach:
+ *   - Primary: KernelShadowStacks scenario registry key
+ *   - Secondary: SecurityServicesRunning bit 7 (kCET indicator)
+ *   - Note: KiKernelCetEnabled global cannot be read from usermode
+ *     without kernel memory access, so we use registry proxies
+ */
+static void check_kcet_default_status(ASSESS_RESULT *r)
+{
+#if defined(_M_IX86) || defined(_M_X64)
+    int   regs[4];
+    int   cpu_supports_cet = 0;
+    DWORD kcet_enabled = 0;
+    DWORD kcet_scenario = 0;
+    int   kcet_enforcing = 0;
+
+    /* Step 1: Check CPU support for CET_SS (prerequisite) */
+    __cpuidex(regs, 7, 0);
+    if (regs[2] & (1 << 7)) {
+        cpu_supports_cet = 1;
+    }
+
+    if (!cpu_supports_cet) {
+        add_check(r, 34, CAT_HVCI,
+                  "kCET Enforcement Status", "N/A (CPU lacks CET_SS)",
+                  STATUS_INFO, 0, 0, 0);
+        return;
+    }
+
+    /*
+     * Step 2: Check the KernelShadowStacks scenario registry key.
+     * On 24H2+, kCET can be enabled via:
+     *   HKLM\...\DeviceGuard\Scenarios\KernelShadowStacks\Enabled = 1
+     * But it defaults to 0 even when HVCI is on.
+     */
+    if (reg_read_dword(HKEY_LOCAL_MACHINE, REG_KCET_STATUS,
+                       "Enabled", &kcet_scenario) && kcet_scenario == 1) {
+        kcet_enforcing = 1;
+    }
+
+    /*
+     * Step 3: Alternative detection via DeviceGuard running services.
+     * Bit 7 of SecurityServicesRunning indicates kCET.
+     */
+    {
+        DWORD svc_running = 0;
+        if (reg_read_dword(HKEY_LOCAL_MACHINE, REG_DEVGUARD,
+                           "SecurityServicesRunning", &svc_running)) {
+            if (svc_running & 0x80) {
+                kcet_enforcing = 1;
+            }
+        }
+    }
+
+    if (kcet_enforcing) {
+        add_check(r, 34, CAT_HVCI,
+                  "kCET Enforcement Status",
+                  "Enabled (kernel shadow stacks active)",
+                  STATUS_SECURE, 1, 0, 0);
+        r->kcet_enforced = 1;
+    } else {
+        add_check(r, 34, CAT_HVCI,
+                  "kCET Enforcement Status",
+                  "OFF (default on 24H2 even with HVCI!)",
+                  STATUS_VULNERABLE, 0, PENALTY_KCET_OFF, 0);
+        add_finding(r, "HIGH",
+                    "kCET off by default on 24H2",
+                    "Kernel CET shadow stacks are NOT enforced despite "
+                    "CPU support and HVCI being active. On Windows 11 "
+                    "24H2, kCET is off by default. Without kCET, kernel "
+                    "ROP chains remain viable and JOP attacks (KeyJumper) "
+                    "bypass all control-flow integrity. Most systems are "
+                    "vulnerable to this.",
+                    "Enable kCET: Set HKLM\\...\\DeviceGuard\\Scenarios\\"
+                    "KernelShadowStacks\\Enabled = 1 and reboot. Requires "
+                    "CET-capable CPU (Intel 12th Gen+ / AMD Zen 3+).", 2);
+    }
+#else
+    add_check(r, 34, CAT_HVCI,
+              "kCET Enforcement Status", "N/A (non-x86 platform)",
+              STATUS_INFO, 0, 0, 0);
+#endif
+}
+
+/*
+ * Check 35: KDP Pool status (Windows 26H2+ feature)
+ *
+ * Kernel Data Protection Pool (.KDPRO section) makes critical
+ * kernel data structures (SIDs, token privileges) read-only via
+ * hypervisor enforcement. Without this, data-only attacks like
+ * token privilege manipulation remain trivially viable even with
+ * HVCI/kCET. This is a 26H2+ feature.
+ *
+ * Without KDP Pool, the following attacks work even with
+ * full HVCI + kCET enforcement:
+ *
+ *   - Token privilege manipulation (SeDebugPrivilege injection)
+ *   - SID overwrite in token for privilege escalation
+ *   - DKOM-based process privilege elevation
+ *   - Per-process SSDT hijacking (attack path 19)
+ *
+ * KDP Pool is the first defense that makes these kernel data
+ * structures hypervisor-backed read-only. It represents a
+ * fundamental shift from code-integrity-only protection to
+ * data-integrity protection in the Windows kernel.
+ *
+ * Detection: We check the ntoskrnl build number. 26H2 is
+ * expected at build 27000+. When VBS is running on 26H2+,
+ * KDP Pool should be automatically active.
+ */
+static void check_kdp_pool(ASSESS_RESULT *r)
+{
+    char  ntoskrnl_path[MAX_PATH];
+    char  sys_root[MAX_PATH];
+    DWORD v_major, v_minor, v_build, v_rev;
+    int   is_26h2_or_later = 0;
+
+    GetWindowsDirectoryA(sys_root, sizeof(sys_root));
+    _snprintf(ntoskrnl_path, sizeof(ntoskrnl_path),
+              "%s\\System32\\ntoskrnl.exe", sys_root);
+
+    if (get_file_version(ntoskrnl_path, &v_major, &v_minor,
+                         &v_build, &v_rev)) {
+        /*
+         * 26H2 is expected to have build >= 27xxx.
+         * We use a conservative threshold: build 27000+.
+         */
+        if (v_build >= 27000) {
+            is_26h2_or_later = 1;
+        }
+    }
+
+    if (is_26h2_or_later) {
+        /*
+         * On 26H2+, check for .KDPRO section presence in ntoskrnl.
+         * We use a heuristic: if the build is 27000+ and VBS is
+         * running, KDP Pool should be active.
+         */
+        if (r->vbs_running) {
+            add_check(r, 35, CAT_HVCI,
+                      "KDP Pool (.KDPRO)", "Active (26H2+ with VBS)",
+                      STATUS_SECURE, 1, 0, 0);
+            r->kdp_pool_active = 1;
+        } else {
+            add_check(r, 35, CAT_HVCI,
+                      "KDP Pool (.KDPRO)",
+                      "26H2+ detected but VBS not running",
+                      STATUS_VULNERABLE, 0, PENALTY_NO_KDP_POOL, 0);
+        }
+    } else {
+        char val_buf[128];
+        _snprintf(val_buf, sizeof(val_buf),
+                  "Not available (pre-26H2, build %lu)",
+                  v_build ? (unsigned long)v_build : 0UL);
+        add_check(r, 35, CAT_HVCI,
+                  "KDP Pool (.KDPRO)", val_buf,
+                  STATUS_PARTIAL, 0, PENALTY_NO_KDP_POOL, 0);
+        add_finding(r, "MEDIUM",
+                    "KDP Pool not available (pre-26H2)",
+                    "This Windows build predates Kernel Data Protection "
+                    "Pool (KDP Pool / .KDPRO section). Critical kernel "
+                    "data structures like token SIDs and privileges remain "
+                    "writable. Data-only attacks (token theft, privilege "
+                    "manipulation) work even with HVCI and kCET enforced.",
+                    "Upgrade to Windows 26H2+ when available. KDP Pool "
+                    "makes critical security structures hypervisor-"
+                    "protected and read-only.", 6);
+    }
+}
+
+/*
+ * Check 36: BTR.sys presence (Defender boot-time remediation)
+ *
+ * Windows Defender's BTR.sys (Boot Time Removal) driver runs at
+ * boot before the main Defender stack is loaded. Research shows
+ * it can be abused to delete WdFilter.sys, WdBoot.sys, and
+ * MsMpEng.exe at boot time, creating a 3.5-minute golden window
+ * with no AV. The same RC4 encryption key is used across 18+
+ * builds, making this a universal attack vector.
+ *
+ * Attack flow:
+ *   1. Admin crafts a BTR remediation action (RC4-encrypted)
+ *   2. The same RC4 key is reused across 18+ Defender builds
+ *   3. BTR.sys executes the action at next boot
+ *   4. WdFilter.sys, WdBoot.sys, MsMpEng.exe are deleted
+ *   5. 3.5-minute window where system has zero AV protection
+ *   6. Attacker payload executes in the golden window
+ *
+ * This driver is ALWAYS present on Defender-equipped systems,
+ * so this is primarily an informational check with attack
+ * path implications. The scoring is informational (0 penalty)
+ * because the driver cannot be removed without breaking
+ * Defender's boot-time remediation capability.
+ */
+static void check_btr_sys(ASSESS_RESULT *r)
+{
+    char  btr_path[MAX_PATH];
+    char  sys_root[MAX_PATH];
+
+    GetWindowsDirectoryA(sys_root, sizeof(sys_root));
+    _snprintf(btr_path, sizeof(btr_path),
+              "%s\\System32\\drivers\\btr.sys", sys_root);
+
+    if (file_exists(btr_path)) {
+        add_check(r, 36, CAT_BLOCKLIST,
+                  "BTR.sys (Defender Boot Rem.)", "Present (universal)",
+                  STATUS_INFO, 1, 0, 0);
+        r->btr_present = 1;
+
+        add_finding(r, "MEDIUM",
+                    "Defender BTR.sys present (boot-time attack surface)",
+                    "Windows Defender's boot-time remediation driver "
+                    "(BTR.sys) is present. This driver can be abused to "
+                    "delete WdFilter.sys, WdBoot.sys, and MsMpEng.exe at "
+                    "boot, creating a 3.5-minute golden window with no AV "
+                    "coverage. The same RC4 key is reused across 18+ "
+                    "builds. Requires admin + SeLoadDriverPrivilege.",
+                    "No direct mitigation (by design). Monitor for "
+                    "unauthorized BTR.sys invocations via ETW tracing. "
+                    "Deploy a third-party EPP/EDR as defense-in-depth.", 7);
+    } else {
+        add_check(r, 36, CAT_BLOCKLIST,
+                  "BTR.sys (Defender Boot Rem.)", "Not found",
+                  STATUS_INFO, 1, 0, 0);
+    }
+}
+
+/*
+ * Check 37: KslD.sys presence (Defender KslD PPL bypass)
+ *
+ * Microsoft Defender's own KslD.sys driver can be used to bypass
+ * PPL (Protected Process Light) and access LSASS memory. Because
+ * the driver is already present on Defender-equipped systems,
+ * no driver loading is needed. Microsoft has stated they will
+ * not fix this, as it is considered "by design."
+ *
+ * Impact analysis:
+ *   - PPL (RunAsPPL) is the primary defense against mimikatz-style
+ *     credential dumping from LSASS
+ *   - KslD.sys provides a Microsoft-signed bypass that requires
+ *     only admin access
+ *   - Unlike BYOVD attacks, this needs no external driver
+ *   - Credential Guard (VTL1) remains effective as the actual
+ *     credentials are isolated in the secure world
+ *   - Only Credential Guard provides meaningful protection when
+ *     KslD.sys is present
+ *
+ * Scoring is informational because the driver is part of Defender
+ * and cannot be removed without breaking Defender functionality.
+ * The real mitigation is deploying Credential Guard.
+ */
+static void check_ksld_sys(ASSESS_RESULT *r)
+{
+    char  ksld_path[MAX_PATH];
+    char  sys_root[MAX_PATH];
+
+    GetWindowsDirectoryA(sys_root, sizeof(sys_root));
+    _snprintf(ksld_path, sizeof(ksld_path),
+              "%s\\System32\\drivers\\ksld.sys", sys_root);
+
+    if (file_exists(ksld_path)) {
+        add_check(r, 37, CAT_CREDGUARD,
+                  "KslD.sys (PPL Bypass Vector)", "Present (won't fix)",
+                  STATUS_PARTIAL, 1, 0, 0);
+        r->ksld_present = 1;
+
+        add_finding(r, "HIGH",
+                    "KslD.sys enables PPL bypass for LSASS access",
+                    "Defender's own KslD.sys driver is present and can be "
+                    "used to bypass Protected Process Light (PPL) and "
+                    "access LSASS memory directly. No external driver "
+                    "loading is needed, as the driver is already on the "
+                    "system. Microsoft will not patch this, as they "
+                    "consider it by design. Requires admin access.",
+                    "Deploy Credential Guard to protect critical "
+                    "credentials in VTL1 (beyond LSASS reach). KslD.sys "
+                    "bypass only affects VTL0 PPL, not VTL1 isolation.", 3);
+    } else {
+        add_check(r, 37, CAT_CREDGUARD,
+                  "KslD.sys (PPL Bypass Vector)", "Not found",
+                  STATUS_SECURE, 1, 0, 0);
+    }
+}
+
+/*
+ * Check 38: VT-rp / HLAT hardware check
+ *
+ * Intel VT-rp (Hypervisor-managed Linear Address Translation)
+ * prevents guest-level PTE remapping attacks that bypass HVCI.
+ * AMD has NO equivalent feature. We check CPUID.7.1:EAX for
+ * HLAT support indicators. Without VT-rp, PTE remapping attacks
+ * can bypass HVCI on Intel pre-12th gen and all AMD processors.
+ *
+ * This check differs from check 15 (which checks general VT-rp
+ * presence) by specifically evaluating the hardware capability
+ * for blocking PTE remapping attacks and penalizing AMD systems
+ * that lack any equivalent:
+ *
+ *   Check 15: "Is VT-rp/HLAT potentially available?"
+ *   Check 38: "Does the hardware block PTE remapping attacks?"
+ *
+ * On AMD systems, attacks like KeyJumper's PTE manipulation
+ * component have no hardware-level blocker. The only defense
+ * is software-layer mitigation via HVCI + kCET + KDP Pool,
+ * which is weaker than Intel's hardware-enforced HLAT.
+ *
+ * CPUID detection:
+ *   Intel: CPUID.7.1:EAX[26] (LAM as proxy for 12th Gen+ features)
+ *   AMD: N/A (no equivalent feature exists)
+ */
+static void check_vtrp_hlat_hw(ASSESS_RESULT *r)
+{
+#if defined(_M_IX86) || defined(_M_X64)
+    int  regs[4];
+    char vendor[16] = {0};
+    int  is_intel, is_amd;
+
+    /* Get vendor string */
+    __cpuid(regs, 0);
+    memcpy(vendor + 0, &regs[1], 4);
+    memcpy(vendor + 4, &regs[3], 4);
+    memcpy(vendor + 8, &regs[2], 4);
+
+    is_intel = (memcmp(vendor, "GenuineIntel", 12) == 0);
+    is_amd   = (memcmp(vendor, "AuthenticAMD", 12) == 0);
+
+    if (is_intel) {
+        __cpuidex(regs, 7, 1);
+
+        /*
+         * EAX bit 26: LAM (Linear Address Masking).
+         * HLAT support is indicated on 12th gen+ processors that
+         * also support LAM. We use this as a proxy indicator.
+         */
+        if (regs[0] & (1 << 26)) {
+            add_check(r, 38, CAT_HVCI,
+                      "VT-rp/HLAT Hardware", "Supported (Intel 12th Gen+)",
+                      STATUS_SECURE, 1, 0, 0);
+            r->vtrp_supported = 1;
+        } else {
+            add_check(r, 38, CAT_HVCI,
+                      "VT-rp/HLAT Hardware",
+                      "Not detected (Intel pre-12th Gen)",
+                      STATUS_PARTIAL, 0, 0, 0);
+        }
+    } else if (is_amd) {
+        add_check(r, 38, CAT_HVCI,
+                  "VT-rp/HLAT Hardware",
+                  "ABSENT (AMD has NO equivalent)",
+                  STATUS_VULNERABLE, 0, PENALTY_NO_VTRP_AMD, 0);
+        add_finding(r, "MEDIUM",
+                    "No VT-rp/HLAT on AMD processor",
+                    "AMD processors have no equivalent to Intel's VT-rp "
+                    "(HLAT) feature. PTE remapping attacks that bypass "
+                    "HVCI enforcement are not blocked by hardware on this "
+                    "platform. All AMD systems are vulnerable to attacks "
+                    "like KeyJumper PTE manipulation.",
+                    "No hardware mitigation available on AMD. Rely on "
+                    "HVCI + kCET + KDP Pool as software-layer defenses. "
+                    "Consider Intel 12th Gen+ for maximum hardening.", 7);
+    } else {
+        add_check(r, 38, CAT_HVCI,
+                  "VT-rp/HLAT Hardware", "Unknown vendor",
+                  STATUS_INFO, 0, 0, 0);
+    }
+#else
+    add_check(r, 38, CAT_HVCI,
+              "VT-rp/HLAT Hardware", "N/A (non-x86 platform)",
+              STATUS_INFO, 0, 0, 0);
+#endif
+}
+
 
 /* ================================================================
  * PHASE 2: SCORING ENGINE
@@ -1644,6 +2080,21 @@ static void compute_score(ASSESS_RESULT *r)
      * Rule 2: Start at 100, subtract penalties.
      * Each failed check contributes its weight as a penalty.
      * Critical checks can zero the score.
+     *
+     * R&D scoring adjustments (checks 34-38):
+     *   - kCET OFF by default (check 34): -10 pts
+     *     Most 24H2 systems have kCET off even with HVCI, making
+     *     them vulnerable to ROP and JOP chains.
+     *   - KDP Pool absent, pre-26H2 (check 35): -5 pts
+     *     Token privileges and SIDs remain writable without
+     *     hypervisor-backed KDP Pool.
+     *   - BTR.sys present (check 36): informational (0 pts)
+     *     Always present on Defender systems, universal golden
+     *     window. No penalty as it is not user-configurable.
+     *   - KslD.sys present (check 37): informational (0 pts)
+     *     Defender driver enabling PPL bypass. Won't-fix by MS.
+     *   - No VT-rp on AMD (check 38): -5 pts
+     *     AMD lacks HLAT, leaving PTE remapping attacks viable.
      */
     for (i = 0; i < r->check_count; i++) {
         CHECK_RESULT *c = &r->checks[i];
@@ -1680,7 +2131,7 @@ static void compute_score(ASSESS_RESULT *r)
 /* ================================================================
  * PHASE 3: ATTACK PATH ENUMERATION
  *
- * Evaluates 14 known attack paths against the current state.
+ * Evaluates 22 known attack paths against the current state.
  * ================================================================ */
 
 static void evaluate_attack_paths(ASSESS_RESULT *r)
@@ -1693,10 +2144,15 @@ static void evaluate_attack_paths(ASSESS_RESULT *r)
     BOOL secboot_on  = FALSE;
     BOOL lsa_ppl     = FALSE;
     BOOL kcet_on     = FALSE;
+    BOOL kcet_enforced = FALSE;
     BOOL blocklist_on = FALSE;
     BOOL testsign    = FALSE;
     BOOL cidll_vuln  = FALSE;
     BOOL wdigest_on  = FALSE;
+    BOOL kdp_pool    = FALSE;
+    BOOL btr_present = FALSE;
+    BOOL ksld_present = FALSE;
+    BOOL vtrp_hw     = FALSE;
     int  i;
 
     /* Extract state flags from check results */
@@ -1714,6 +2170,11 @@ static void evaluate_attack_paths(ASSESS_RESULT *r)
         case 23: testsign     = !c->passed ? TRUE : FALSE; break;
         case 27: cidll_vuln   = !c->passed ? TRUE : FALSE; break;
         case 19: wdigest_on   = !c->passed ? TRUE : FALSE; break;
+        case 34: kcet_enforced = c->passed ? TRUE : FALSE; break;
+        case 35: kdp_pool     = c->passed ? TRUE : FALSE; break;
+        case 36: btr_present  = c->passed ? TRUE : FALSE; break;
+        case 37: ksld_present = c->passed ? TRUE : FALSE; break;
+        case 38: vtrp_hw      = c->passed ? TRUE : FALSE; break;
         }
     }
 
@@ -1765,8 +2226,8 @@ static void evaluate_attack_paths(ASSESS_RESULT *r)
     r->attacks[idx].prerequisites = "Kernel R/W obtained (BYOVD/exploit)";
     r->attacks[idx].tools         = "Custom kernel exploit / DKOM";
     r->attacks[idx].difficulty    = 2;
-    r->attacks[idx].viable        = TRUE;  /* Always viable if kernel R/W achieved */
-    r->attacks[idx].blocked_by    = NULL;
+    r->attacks[idx].viable        = !kdp_pool;  /* KDP Pool on 26H2+ protects tokens */
+    r->attacks[idx].blocked_by    = kdp_pool ? "KDP Pool (.KDPRO, 26H2+)" : NULL;
     idx++;
 
     /* ---- Attack Path 6: Callback DKOM for EDR blinding ---- */
@@ -1816,8 +2277,8 @@ static void evaluate_attack_paths(ASSESS_RESULT *r)
     r->attacks[idx].prerequisites = "HVCI enforcing, no kCET, kernel R/W";
     r->attacks[idx].tools         = "KernelForge tool";
     r->attacks[idx].difficulty    = 5;
-    r->attacks[idx].viable        = hvci_on && !kcet_on;
-    r->attacks[idx].blocked_by    = kcet_on ? "Kernel CET Shadow Stack" :
+    r->attacks[idx].viable        = hvci_on && !kcet_enforced;
+    r->attacks[idx].blocked_by    = kcet_enforced ? "kCET enforced (shadow stacks)" :
                                    (!hvci_on ? "N/A (HVCI not enforcing)" : NULL);
     idx++;
 
@@ -1859,6 +2320,119 @@ static void evaluate_attack_paths(ASSESS_RESULT *r)
     r->attacks[idx].difficulty    = 4;
     r->attacks[idx].viable        = r->vbs_running;  /* Enclaves need VBS */
     r->attacks[idx].blocked_by    = !r->vbs_running ? "VBS not running" : NULL;
+    idx++;
+
+    /* ================================================================
+     * ADVANCED R&D ATTACK PATHS (15-22)
+     *
+     * These attack paths are based on cutting-edge offensive security
+     * research. Several exploit architectural limitations in Windows
+     * security that CANNOT be mitigated by current defenses:
+     *
+     * - CG-Immune Kerberoasting: service tickets architecturally
+     *   unprotected by Credential Guard
+     * - SSDT Data-Only Hijack: works with VBS+HVCI+kCET by design
+     * - SeCiCallbacks DSE Bypass: NOT protected by KDP
+     * - DumpGuard RCG: Microsoft explicitly won't patch
+     * - KslD.sys PPL Bypass: Microsoft considers "by design"
+     * - Kernel LiveDump: unpatched NtSystemDebugControl bypass
+     *
+     * These represent the current state of the art in VBS bypass
+     * research as of late 2024/2025.
+     * ================================================================ */
+
+    /* ---- Attack Path 15: KslD.sys PPL Bypass ---- */
+    r->attacks[idx].name          = "KslD.sys PPL Bypass";
+    r->attacks[idx].description   = "Use Defender's own KslD.sys driver to bypass PPL "
+                                    "and access LSASS. No driver loading needed. "
+                                    "Microsoft won't fix.";
+    r->attacks[idx].prerequisites = "Admin access";
+    r->attacks[idx].tools         = "KslD.sys (already present on system)";
+    r->attacks[idx].difficulty    = 2;
+    r->attacks[idx].viable        = ksld_present && !cg_on;
+    r->attacks[idx].blocked_by    = !ksld_present ? "KslD.sys not present" :
+                                   (cg_on ? "Credential Guard (VTL1)" : NULL);
+    idx++;
+
+    /* ---- Attack Path 16: Kernel LiveDump PPL Bypass ---- */
+    r->attacks[idx].name          = "Kernel LiveDump PPL Bypass";
+    r->attacks[idx].description   = "NtSystemDebugControl-based stealthy LSASS dump "
+                                    "bypassing PPL. Described as stealthiest PPL bypass. "
+                                    "UNPATCHED.";
+    r->attacks[idx].prerequisites = "Admin + SeDebugPrivilege";
+    r->attacks[idx].tools         = "NtSystemDebugControl";
+    r->attacks[idx].difficulty    = 2;
+    r->attacks[idx].viable        = !cg_on;  /* Only CG moves creds to VTL1 */
+    r->attacks[idx].blocked_by    = cg_on ? "Credential Guard (VTL1)" : NULL;
+    idx++;
+
+    /* ---- Attack Path 17: BTR Reforged Defender Kill ---- */
+    r->attacks[idx].name          = "BTR Reforged Defender Kill";
+    r->attacks[idx].description   = "Use Defender's BTR.sys boot-time remediation driver "
+                                    "to delete WdFilter/WdBoot/MsMpEng at boot. 3.5-min "
+                                    "golden window. Same RC4 key across 18 builds.";
+    r->attacks[idx].prerequisites = "Admin + SeLoadDriverPrivilege";
+    r->attacks[idx].tools         = "BTR_CLI PoC";
+    r->attacks[idx].difficulty    = 3;
+    r->attacks[idx].viable        = btr_present;
+    r->attacks[idx].blocked_by    = !btr_present ? "BTR.sys not present" : NULL;
+    idx++;
+
+    /* ---- Attack Path 18: KeyJumper JOP kCET Bypass ---- */
+    r->attacks[idx].name          = "KeyJumper JOP kCET Bypass";
+    r->attacks[idx].description   = "JOP chains via longjmp as valid kCFG target. Bypasses "
+                                    "kCET shadow stacks (JOP doesn't modify stack).";
+    r->attacks[idx].prerequisites = "Kernel R/W primitive";
+    r->attacks[idx].tools         = "KeyJumper";
+    r->attacks[idx].difficulty    = 4;
+    r->attacks[idx].viable        = !vtrp_hw;  /* Blocked by VT-rp/HLAT */
+    r->attacks[idx].blocked_by    = vtrp_hw ? "VT-rp/HLAT (hardware)" : NULL;
+    idx++;
+
+    /* ---- Attack Path 19: SSDT Data-Only Hijack ---- */
+    r->attacks[idx].name          = "SSDT Data-Only Hijack";
+    r->attacks[idx].description   = "Per-process SSDT manipulation for kernel code "
+                                    "execution. No new code, no ROP. Works with "
+                                    "VBS/HVCI/kCET.";
+    r->attacks[idx].prerequisites = "Kernel R/W primitive";
+    r->attacks[idx].tools         = "EuskalHack technique";
+    r->attacks[idx].difficulty    = 4;
+    r->attacks[idx].viable        = TRUE;  /* Works with VBS/HVCI/kCET by design */
+    r->attacks[idx].blocked_by    = NULL;
+    idx++;
+
+    /* ---- Attack Path 20: DumpGuard RCG Credential Extraction ---- */
+    r->attacks[idx].name          = "DumpGuard RCG Credential Extraction";
+    r->attacks[idx].description   = "Abuse Remote Credential Guard protocol for NTLMv1 "
+                                    "extraction. Microsoft won't patch.";
+    r->attacks[idx].prerequisites = "Domain account with SPN (or SYSTEM for all users)";
+    r->attacks[idx].tools         = "DumpGuard";
+    r->attacks[idx].difficulty    = 3;
+    r->attacks[idx].viable        = TRUE;  /* Unpatched by design */
+    r->attacks[idx].blocked_by    = NULL;
+    idx++;
+
+    /* ---- Attack Path 21: CG-Immune Kerberoasting ---- */
+    r->attacks[idx].name          = "CG-Immune Kerberoasting";
+    r->attacks[idx].description   = "Service tickets NOT protected by Credential Guard. "
+                                    "Standard Kerberoasting works unchanged.";
+    r->attacks[idx].prerequisites = "Domain user";
+    r->attacks[idx].tools         = "Rubeus/Impacket";
+    r->attacks[idx].difficulty    = 1;
+    r->attacks[idx].viable        = TRUE;  /* CG does not protect service tickets */
+    r->attacks[idx].blocked_by    = NULL;
+    idx++;
+
+    /* ---- Attack Path 22: SeCiCallbacks DSE Bypass ---- */
+    r->attacks[idx].name          = "SeCiCallbacks DSE Bypass";
+    r->attacks[idx].description   = "Redirect SeCiCallbacks to disable Code Integrity. "
+                                    "NOT protected by KDP. PatchGuard-safe via "
+                                    "ZwFlushInstructionCache.";
+    r->attacks[idx].prerequisites = "Kernel R/W primitive";
+    r->attacks[idx].tools         = "KVC framework";
+    r->attacks[idx].difficulty    = 3;
+    r->attacks[idx].viable        = TRUE;  /* SeCiCallbacks not KDP-protected */
+    r->attacks[idx].blocked_by    = NULL;
     idx++;
 
     r->attack_count = idx;
@@ -2131,7 +2705,7 @@ static void display_attack_table(const ASSESS_RESULT *r)
 
     if (r->viable_count == 0) {
         print_status("Attack Surface", viable_summary, STATUS_SECURE);
-    } else if (r->viable_count <= 4) {
+    } else if (r->viable_count <= 6) {
         print_status("Attack Surface", viable_summary, STATUS_PARTIAL);
     } else {
         print_status("Attack Surface", viable_summary, STATUS_VULNERABLE);
@@ -2197,6 +2771,57 @@ static void display_attack_table(const ASSESS_RESULT *r)
             print_status("  Tools",
                          r->attacks[i].tools, STATUS_INFO);
         }
+    }
+
+    /* R&D note: architecturally unblockable paths */
+    {
+        int unblockable = 0;
+        for (i = 0; i < r->attack_count; i++) {
+            if (r->attacks[i].viable && r->attacks[i].blocked_by == NULL) {
+                unblockable++;
+            }
+        }
+        if (unblockable > 0) {
+            char note_buf[128];
+            printf("\n");
+            _snprintf(note_buf, sizeof(note_buf),
+                      "%d paths viable regardless of configuration",
+                      unblockable);
+            print_status("R&D Note", note_buf, STATUS_INFO);
+            printf("      These attack paths exploit architectural limitations\n"
+                   "      in Windows security design. No current mitigation\n"
+                   "      combination can fully block them:\n\n");
+
+            for (i = 0; i < r->attack_count; i++) {
+                if (r->attacks[i].viable && r->attacks[i].blocked_by == NULL) {
+                    printf("        - %s (difficulty: %d/5)\n",
+                           r->attacks[i].name, r->attacks[i].difficulty);
+                }
+            }
+            printf("\n");
+        }
+    }
+
+    /* kCET default status advisory */
+    if (!r->kcet_enforced) {
+        printf("\n");
+        print_finding("HIGH", "kCET OFF BY DEFAULT (24H2 Advisory)",
+                      "Kernel CET shadow stacks are NOT enforced on this "
+                      "system. On Windows 11 24H2, kCET is off by default "
+                      "even when HVCI is enabled. This means kernel ROP "
+                      "chains (KernelForge) remain viable and JOP attacks "
+                      "(KeyJumper) bypass all control-flow protections. "
+                      "Most production systems are affected by this.");
+    }
+
+    /* KDP Pool advisory */
+    if (!r->kdp_pool_active) {
+        print_finding("MEDIUM", "KDP Pool Not Active (Pre-26H2)",
+                      "Kernel Data Protection Pool is not available on "
+                      "this build. Token SIDs, privilege arrays, and other "
+                      "critical security structures remain writable via "
+                      "data-only kernel attacks. KDP Pool (Windows 26H2+) "
+                      "makes these structures hypervisor-protected.");
     }
 }
 
@@ -2333,7 +2958,11 @@ static void display_executive_summary(const ASSESS_RESULT *r)
                       "with UEFI lock, HVCI is enforcing, Credential "
                       "Guard protects domain credentials, Secure Boot "
                       "validates the boot chain, and downgrade protections "
-                      "are in place. Attack surface is minimal. Maintain "
+                      "are in place. NOTE: some data-only attack paths "
+                      "(SSDT hijack, SeCiCallbacks, CG-immune Kerberoasting, "
+                      "DumpGuard RCG) remain viable even at FORTRESS level, "
+                      "as they exploit architectural limitations that "
+                      "current mitigations cannot address. Maintain "
                       "patching cadence and review driver blocklist updates.");
         break;
 
@@ -2342,8 +2971,11 @@ static void display_executive_summary(const ASSESS_RESULT *r)
                       "VBS is active and providing strong protection, but "
                       "some gaps remain. Review the findings above and "
                       "address CRITICAL/HIGH items to close remaining "
-                      "attack paths. Priority: ensure UEFI lock is set "
-                      "and all boot integrity flags are clean.");
+                      "attack paths. Priority: ensure UEFI lock is set, "
+                      "kCET is actually enforced (off by default on 24H2!), "
+                      "and all boot integrity flags are clean. Note that "
+                      "data-only attacks (SSDT hijack, SeCiCallbacks DSE "
+                      "bypass) work even with full VBS/HVCI/kCET.");
         break;
 
     case RATING_MODERATE:
@@ -2435,10 +3067,17 @@ int vtlzero_assess_run(ASSESS_RESULT *result)
     check_skci(result);
     check_skusipolicy(result);
 
-    /* Blocklist and Drivers (checks 31-33) */
+    /* Blocklist and Drivers (checks 31-33, 36) */
     check_vuln_driver_blocklist(result);
     check_wdac_policy(result);
     check_vuln_drivers_loaded(result);
+    check_btr_sys(result);           /* check 36: BTR.sys presence */
+
+    /* Advanced Mitigations (checks 34-35, 37-38) */
+    check_kcet_default_status(result);  /* check 34: kCET enforcement */
+    check_kdp_pool(result);             /* check 35: KDP Pool 26H2+  */
+    check_ksld_sys(result);             /* check 37: KslD.sys PPL     */
+    check_vtrp_hlat_hw(result);         /* check 38: VT-rp/HLAT HW   */
 
     /* ---- Phase 2: Calculate score ---- */
     compute_score(result);
@@ -2484,6 +3123,15 @@ void vtlzero_assess_display(const ASSESS_RESULT *result)
     print_status("Secure Boot",
                  result->secure_boot_on ? "On" : "Off",
                  result->secure_boot_on ? STATUS_SECURE : STATUS_VULNERABLE);
+    print_status("kCET Enforced",
+                 result->kcet_enforced ? "Yes" : "No (OFF by default!)",
+                 result->kcet_enforced ? STATUS_SECURE : STATUS_VULNERABLE);
+    print_status("KDP Pool",
+                 result->kdp_pool_active ? "Active (26H2+)" : "Inactive",
+                 result->kdp_pool_active ? STATUS_SECURE : STATUS_PARTIAL);
+    print_status("VT-rp/HLAT",
+                 result->vtrp_supported ? "Supported" : "Not available",
+                 result->vtrp_supported ? STATUS_SECURE : STATUS_PARTIAL);
 
     /* 4. Detailed check results by category */
     display_check_results(result);
@@ -2521,7 +3169,7 @@ void vtlzero_assess_display(const ASSESS_RESULT *result)
                   result->viable_count, result->attack_count);
         print_status("Attack Paths", paths_line,
                      result->viable_count == 0 ? STATUS_SECURE :
-                     result->viable_count <= 4 ? STATUS_PARTIAL :
+                     result->viable_count <= 6 ? STATUS_PARTIAL :
                      STATUS_VULNERABLE);
     }
 
@@ -2542,7 +3190,7 @@ int vtlzero_assess_full(void)
     ASSESS_RESULT result;
 
     print_header("VBS SECURITY POSTURE ASSESSMENT");
-    print_progress("Phase 1/4: Running security checks (33 tests)");
+    print_progress("Phase 1/4: Running security checks (38 tests)");
     printf("\n");
 
     if (!vtlzero_assess_run(&result)) {

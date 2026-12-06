@@ -205,6 +205,12 @@ typedef struct _ENC_VULN_ENTRY {
     BOOL        is_blocklisted;         /* In VbsSiPolicy.p7b as of now   */
     const char  *impact;               /* Security impact narrative       */
     const char  *severity;             /* CRITICAL, HIGH, MEDIUM, LOW     */
+    /* Extended fields (v2): zero-initialized by partial initializers */
+    const char  *component;            /* Parent component (Edge, Recall) */
+    const char  *attack_value;         /* BYOVE target value assessment   */
+    const char  *exploit_chain_ref;    /* Cross-ref to exploit chain ID   */
+    const char  *encryption_scheme;    /* Crypto used, e.g. AES-256-GCM  */
+    const char  *key_protection;       /* Key guard, e.g. TPM+VBS sealed */
 } ENC_VULN_ENTRY;
 
 /*
@@ -226,6 +232,79 @@ typedef struct _ENC_DETECTION_INDICATOR {
     const char *description;           /* Why it matters                  */
     const char *method;                /* How to detect it                */
 } ENC_DETECTION_INDICATOR;
+
+/*
+ * ENC_BYOVE_TARGET - Extended BYOVE target database entry.
+ *
+ * Tracks all known VBS enclave DLLs that are interesting from a
+ * BYOVE perspective, whether or not they have known CVEs. This is
+ * a superset of the vulnerability database, covering high-value
+ * targets like Windows Recall enclaves, SQL Server Always Encrypted,
+ * Windows Search, and others.
+ */
+typedef struct _ENC_BYOVE_TARGET {
+    const WCHAR *dll_name;              /* Filename to match              */
+    const char  *component;            /* Parent product/feature          */
+    const char  *description;          /* What this enclave protects      */
+    const char  *cve;                  /* Known CVE, or NULL if none      */
+    BOOL        is_blocklisted;        /* In VbsSiPolicy.p7b              */
+    const char  *vuln_status;          /* "VULNERABLE", "UNKNOWN", etc.   */
+    const char  *encryption_scheme;    /* Crypto used (AES-256-GCM, etc.) */
+    const char  *key_protection;       /* Key guard method                */
+    const char  *attack_value;         /* LOW, MEDIUM, HIGH, CRITICAL     */
+    const char  *attack_notes;         /* Exploitation notes              */
+    DWORD       known_ver_major;       /* Known version major             */
+    DWORD       known_ver_minor;       /* Known version minor             */
+    DWORD       known_ver_build;       /* Known version build             */
+    DWORD       known_ver_rev;         /* Known version revision          */
+    BOOL        version_known;         /* TRUE if version info available  */
+    BOOL        strict_memory;         /* Uses IMAGE_ENCLAVE_POLICY_STRICT_MEMORY */
+} ENC_BYOVE_TARGET;
+
+/*
+ * ENC_EXPLOIT_CHAIN_STEP - Single step in a documented exploit chain.
+ *
+ * Used to record full exploit chains like the Doyensec SFAPE chain
+ * (CVE-2026-83498) with exact RVAs and technique references.
+ */
+typedef struct _ENC_EXPLOIT_CHAIN_STEP {
+    int          step_number;           /* 1-based step index             */
+    const char  *technique;            /* Technique name                  */
+    const char  *description;          /* What this step does             */
+    const char  *target;               /* Target address/symbol           */
+    const char  *rva_or_offset;        /* RVA or offset if known          */
+    const char  *precondition;         /* What must be true               */
+    const char  *outcome;              /* What this step achieves         */
+} ENC_EXPLOIT_CHAIN_STEP;
+
+/*
+ * ENC_EDR_VISIBILITY_ENTRY - EDR visibility matrix for enclave ops.
+ *
+ * Documents what EDR/security tools can and cannot see when VBS
+ * enclaves are in use. Critical for understanding detection gaps.
+ */
+typedef struct _ENC_EDR_VISIBILITY_ENTRY {
+    const char  *activity;             /* What the enclave does           */
+    BOOL        visible_to_edr;        /* TRUE if EDR can observe this    */
+    const char  *visibility_detail;    /* What exactly is/isn't visible   */
+    const char  *detection_method;     /* How to detect if visible        */
+    const char  *evasion_note;         /* How attackers exploit the gap   */
+} ENC_EDR_VISIBILITY_ENTRY;
+
+/*
+ * ENC_ANTIFORENSIC_TECHNIQUE - Anti-forensics technique using enclaves.
+ *
+ * Catalogs techniques that leverage VBS enclave properties to
+ * defeat forensic analysis and security tooling.
+ */
+typedef struct _ENC_ANTIFORENSIC_TECHNIQUE {
+    const char  *name;                 /* Technique name                  */
+    const char  *category;            /* persistence, evasion, crypto     */
+    const char  *description;         /* Detailed description             */
+    const char  *enclave_api;         /* Relevant enclave API             */
+    const char  *detection_difficulty; /* TRIVIAL, MODERATE, HARD, NONE   */
+    const char  *mitre_id;            /* MITRE ATT&CK ID, or NULL        */
+} ENC_ANTIFORENSIC_TECHNIQUE;
 
 
 /* ================================================================
@@ -294,7 +373,7 @@ static const ENC_VULN_ENTRY g_vuln_db[] = {
     /* ---- Windows Secure Features APE ---- */
 
     /*
-     * CVE-2026-83498: VTL1 code execution chain
+     * CVE-2026-83498: VTL1 code execution chain (Doyensec SFAPE)
      *
      * Memory corruption in SFAPE.dll (Secure Features Application
      * Policy Engine) enables attacker-controlled code execution
@@ -304,6 +383,20 @@ static const ENC_VULN_ENTRY g_vuln_db[] = {
      * BLOCKLISTED: Microsoft added vulnerable hashes to
      * VbsSiPolicy.p7b, so BYOVE with SFAPE.dll is blocked on
      * systems with the current policy applied.
+     *
+     * Doyensec exploit chain details (8-step):
+     *   - g_enclaveBase at RVA 0xE86C (leaked via enclave callout)
+     *   - Credential-context map at RVA 0xE060
+     *   - VTT replacement via vertdll+0x2CCB0 / vertdll+0x2CCB8
+     *     (VertValidTargetTable pointer pair)
+     *   - RtlCaptureContext + NtContinue gadget for arbitrary VTL1
+     *     function calls with 0 to 16 arguments
+     *   - EnclaveCopyIntoEnclave / EnclaveCopyOutOfEnclave backed
+     *     by Secure Kernel service 0x08000019
+     *   - ACG (Arbitrary Code Guard) blocks RWX allocation in
+     *     enclaves, forcing VTT-based code reuse instead
+     *   - Full chain: leak base -> corrupt VTT -> redirect flow
+     *     -> call arbitrary VTL1 functions -> exfiltrate secrets
      */
     {
         L"SFAPE.dll",
@@ -316,7 +409,156 @@ static const ENC_VULN_ENTRY g_vuln_db[] = {
         "VTL1 context, fully compromising the enclave isolation "
         "boundary and allowing the attacker to operate within the "
         "secure world with VTL1 privileges",
-        "CRITICAL"
+        "CRITICAL",
+        /* Extended fields (v2) */
+        "Windows Secure Features",  /* component */
+        "CRITICAL",                 /* attack_value */
+        "SFAPE_CHAIN_8STEP",        /* exploit_chain_ref */
+        NULL,                       /* encryption_scheme */
+        NULL                        /* key_protection */
+    },
+
+    /* ---- Windows Recall Enclaves ---- */
+
+    /*
+     * Windows Recall uses three VBS enclave DLLs to protect
+     * screenshot data, settings, and encrypted storage. All three
+     * use AES-256-GCM with sealed keys linked to TPM + VBS.
+     *
+     * No known CVEs yet. These are HIGH-VALUE BYOVE targets because:
+     *   - They protect highly sensitive user data (screenshots of
+     *     everything the user does)
+     *   - storage_support.dll contains full DB schema as plaintext
+     *     CREATE TABLE statements in its .rdata section
+     *   - VBS enclave protects data at rest, but the rendering
+     *     pipeline operates in VTL0, creating an attack surface
+     *   - All three are properly signed with VBS enclave EKU
+     *
+     * Attack strategy: rather than finding memory corruption in
+     * these enclaves (which are well-audited), the preferred
+     * approach is to attack the VTL0 rendering pipeline that
+     * must decrypt and display Recall snapshots.
+     */
+    {
+        L"snapshot_support.dll",
+        NULL,                       /* No CVE yet */
+        "Windows Recall screenshot capture enclave, handles "
+        "screenshot acquisition and preliminary processing "
+        "before encryption and storage",
+        0, 0, 0, 0,                /* No fix version (no vuln) */
+        FALSE,                      /* Not blocklisted */
+        "If compromised, grants access to raw screenshot data "
+        "captured by Windows Recall, including all visible "
+        "screen content across all applications. The enclave "
+        "processes screenshots before they are encrypted, making "
+        "this DLL a critical interception point",
+        "HIGH",
+        /* Extended fields (v2) */
+        "Windows Recall",           /* component */
+        "CRITICAL",                 /* attack_value */
+        NULL,                       /* exploit_chain_ref */
+        "AES-256-GCM",             /* encryption_scheme */
+        "TPM + VBS sealed keys"    /* key_protection */
+    },
+    {
+        L"settings_support.dll",
+        NULL,                       /* No CVE yet */
+        "Windows Recall settings and configuration enclave, "
+        "manages Recall feature preferences and sensitivity "
+        "filters within VTL1 isolation",
+        0, 0, 0, 0,                /* No fix version (no vuln) */
+        FALSE,                      /* Not blocklisted */
+        "If compromised, allows manipulation of Recall settings "
+        "including disabling sensitivity filters, expanding "
+        "capture scope, or modifying retention policies. Could "
+        "be used to silently enable maximum data collection",
+        "MEDIUM",
+        /* Extended fields (v2) */
+        "Windows Recall",           /* component */
+        "HIGH",                     /* attack_value */
+        NULL,                       /* exploit_chain_ref */
+        "AES-256-GCM",             /* encryption_scheme */
+        "TPM + VBS sealed keys"    /* key_protection */
+    },
+    {
+        L"storage_support.dll",
+        NULL,                       /* No CVE yet */
+        "Windows Recall encrypted snapshot storage enclave, "
+        "manages the SQLite database with AES-256-GCM encryption "
+        "and contains complete DB schema as plaintext CREATE TABLE "
+        "statements in .rdata section strings",
+        0, 0, 0, 0,                /* No fix version (no vuln) */
+        FALSE,                      /* Not blocklisted */
+        "If compromised, grants direct access to the encrypted "
+        "snapshot database including all historical screenshots. "
+        "The .rdata section contains full CREATE TABLE statements "
+        "revealing the database schema, aiding targeted extraction. "
+        "Highest value Recall target: contains the complete data store",
+        "CRITICAL",
+        /* Extended fields (v2) */
+        "Windows Recall",           /* component */
+        "CRITICAL",                 /* attack_value */
+        NULL,                       /* exploit_chain_ref */
+        "AES-256-GCM",             /* encryption_scheme */
+        "TPM + VBS sealed keys"    /* key_protection */
+    },
+
+    /* ---- SQL Server Always Encrypted ---- */
+
+    /*
+     * Aetm-enclave.dll: SQL Server Always Encrypted with secure
+     * enclaves. Used for in-place encryption operations on
+     * sensitive database columns. No publicly known CVEs, but
+     * the enclave processes plaintext column data during query
+     * evaluation, making it a valuable target.
+     */
+    {
+        L"Aetm-enclave.dll",
+        NULL,                       /* No CVE yet */
+        "SQL Server Always Encrypted Trusted Module enclave, "
+        "performs in-place cryptographic operations on sensitive "
+        "database columns within VTL1 isolation",
+        0, 0, 0, 0,
+        FALSE,                      /* Not blocklisted */
+        "If compromised, grants access to plaintext values of "
+        "Always Encrypted database columns during query processing. "
+        "The enclave necessarily decrypts column data for operations "
+        "like pattern matching and range comparisons, exposing "
+        "plaintext to any VTL1 code execution primitive",
+        "HIGH",
+        /* Extended fields (v2) */
+        "SQL Server Always Encrypted",  /* component */
+        "CRITICAL",                      /* attack_value */
+        NULL,                            /* exploit_chain_ref */
+        "AES-256 (column encryption)",   /* encryption_scheme */
+        "Column master key (CMK)"        /* key_protection */
+    },
+
+    /* ---- Windows Search ---- */
+
+    /*
+     * sfsenclave.dll: Windows Search secure features enclave.
+     * Purpose not fully documented publicly, but signed with
+     * VBS enclave EKU and present on modern Windows 11 builds.
+     */
+    {
+        L"sfsenclave.dll",
+        NULL,                       /* No CVE yet */
+        "Windows Search secure features enclave, handles "
+        "protected search indexing operations within VTL1",
+        0, 0, 0, 0,
+        FALSE,                      /* Not blocklisted */
+        "If compromised, may grant access to search index data "
+        "processed within the enclave. The search index contains "
+        "metadata and content snippets from user files, emails, "
+        "and other indexed content",
+        "MEDIUM",
+        /* Extended fields (v2) */
+        "Windows Search",           /* component */
+        "MEDIUM",                   /* attack_value */
+        NULL,                       /* exploit_chain_ref */
+        NULL,                       /* encryption_scheme */
+        NULL                        /* key_protection */
     },
 };
 
@@ -385,6 +627,94 @@ static const ENC_ATTACK_TECHNIQUE g_attack_techniques[] = {
         NULL,
         "CRITICAL"
     },
+    {
+        "VTT Replacement with RtlCaptureContext+NtContinue",
+        "execution",
+        "Build a replacement VertValidTargetTable in writable enclave "
+        "memory, then overwrite the vertdll.dll VTT pointer pair at "
+        "offsets +0x2CCB0 and +0x2CCB8. The replacement table redirects "
+        "enclave callouts to RtlCaptureContext, which captures the "
+        "current register state into a CONTEXT structure. The attacker "
+        "then modifies the saved RIP to point to any existing VTL1 "
+        "function and calls NtContinue to resume execution there. "
+        "This technique supports calling functions with 0 to 16 "
+        "arguments by pre-loading registers and stack slots in the "
+        "CONTEXT. This is the proven alternative to ACG-blocked RWX "
+        "allocation in enclave memory.",
+        NULL,
+        "CRITICAL"
+    },
+    {
+        "Strict Memory Policy Absence Exploitation",
+        "execution",
+        "Most existing VBS enclave DLLs do NOT set the "
+        "IMAGE_ENCLAVE_POLICY_STRICT_MEMORY flag (bit 0x2 in "
+        "PolicyFlags). Without strict memory, the enclave loader "
+        "does not enforce W^X within the enclave address space, "
+        "enabling pointer-based attacks: an attacker who achieves "
+        "arbitrary write within the enclave can modify code pointers "
+        "(vtables, function pointers, return addresses) without "
+        "needing to allocate new executable memory. Detection: check "
+        "PolicyFlags for the 0x2 bit. SDK 10.0.26100.3624+ added this "
+        "flag but it remains opt-in. Enclaves compiled before this SDK "
+        "version are inherently vulnerable to pointer-based attacks.",
+        NULL,
+        "HIGH"
+    },
+    {
+        "EnclaveSealData Persistent Key Storage",
+        "defense-evasion",
+        "Use the EnclaveSealData API to encrypt and persist attacker "
+        "keys or configuration tied to the specific enclave identity "
+        "and machine. Sealed data can only be unsealed by the same "
+        "enclave on the same machine, providing tamper-resistant "
+        "storage invisible to VTL0 forensic tools. The sealed blob "
+        "is opaque, AES-256-GCM encrypted with a key derived from "
+        "the enclave measurement and TPM-bound platform key.",
+        "T1027",
+        "HIGH"
+    },
+    {
+        "Enclave-Based C2 Key Management",
+        "command-and-control",
+        "Store C2 encryption keys exclusively within VTL1 enclave "
+        "memory, performing all key derivation and message "
+        "encryption/decryption inside the enclave. The VTL0 C2 "
+        "implant passes encrypted traffic blobs to the enclave for "
+        "processing, never exposing plaintext keys in VTL0 memory. "
+        "Even kernel-mode memory forensics cannot extract the keys "
+        "because VTL0 (including Ring 0) cannot read VTL1 pages.",
+        "T1573",
+        "CRITICAL"
+    },
+    {
+        "Recall Rendering Pipeline Interception",
+        "credential-access",
+        "Windows Recall decrypts screenshots inside the VBS enclave "
+        "but must pass plaintext image data to VTL0 for rendering "
+        "in the user interface. This VTL0 rendering pipeline is the "
+        "weak point: by hooking or intercepting the shared memory "
+        "region between the enclave and the renderer, an attacker "
+        "can capture decrypted screenshots without attacking the "
+        "enclave itself. The data is briefly plaintext in VTL0 "
+        "memory during display, creating a window for extraction.",
+        NULL,
+        "HIGH"
+    },
+    {
+        "EnclaveCopy Primitives for Data Exfiltration",
+        "exfiltration",
+        "EnclaveCopyIntoEnclave and EnclaveCopyOutOfEnclave, backed "
+        "by Secure Kernel service 0x08000019, provide validated "
+        "memory copy between VTL0 and VTL1. With code execution in "
+        "VTL1, an attacker can use EnclaveCopyOutOfEnclave to read "
+        "arbitrary enclave memory (sealed credentials, encryption "
+        "keys, internal state) into VTL0-accessible buffers for "
+        "exfiltration. These are legitimate APIs, so their use does "
+        "not trigger anomaly detection.",
+        NULL,
+        "HIGH"
+    },
 };
 
 #define ENC_ATTACK_TECHNIQUE_COUNT \
@@ -435,10 +765,586 @@ static const ENC_DETECTION_INDICATOR g_detection_indicators[] = {
         "Monitor LoadLibrary/LdrLoadDll for DLLs that contain "
         "IMAGE_ENCLAVE_CONFIG loaded from non-standard paths"
     },
+    {
+        "EnclaveSealData/EnclaveUnsealData calls in unexpected contexts",
+        "These APIs provide tamper-resistant encrypted storage tied "
+        "to the enclave identity. Their use outside of known "
+        "enclave-using applications may indicate persistent key "
+        "storage or configuration hiding by malware.",
+        "ETW tracing on enclave seal/unseal syscalls, correlating "
+        "with the calling process and enclave DLL identity"
+    },
+    {
+        "Windows Recall enclave DLLs loaded outside Recall context",
+        "snapshot_support.dll, settings_support.dll, and "
+        "storage_support.dll should only be loaded by the Windows "
+        "Recall service (memoirservice.exe). Their presence in any "
+        "other process indicates BYOVE with Recall enclaves.",
+        "Process module enumeration checking for Recall enclave "
+        "DLLs in non-Recall processes, combined with ETW enclave "
+        "creation monitoring"
+    },
+    {
+        "Enclave DLLs without STRICT_MEMORY policy in production",
+        "Enclaves compiled without IMAGE_ENCLAVE_POLICY_STRICT_MEMORY "
+        "(PolicyFlags bit 0x2) are vulnerable to pointer-based attacks. "
+        "While most current enclaves lack this flag, defenders should "
+        "track which enclaves on the system do not enforce strict memory.",
+        "Parse PE headers of all enclave DLLs on disk and flag those "
+        "where PolicyFlags & 0x2 == 0, indicating no strict memory. "
+        "Cross-reference with the BYOVE target database"
+    },
+    {
+        "vertdll.dll VertValidTargetTable modification",
+        "The VTT at vertdll+0x2CCB0/0x2CCB8 controls valid call "
+        "targets for VTL1 transitions. Modification of these pointers "
+        "is the primary code execution technique after ACG blocks RWX. "
+        "While VTL0 cannot directly observe VTL1 memory, anomalous "
+        "patterns in enclave callout sequences may indicate VTT "
+        "replacement.",
+        "Hypervisor-level memory monitoring of VTT regions via "
+        "extended page table (EPT) write tracking on the vertdll.dll "
+        "data pages containing the VTT pointer pair"
+    },
 };
 
 #define ENC_DETECTION_INDICATOR_COUNT \
     (sizeof(g_detection_indicators) / sizeof(g_detection_indicators[0]))
+
+
+/* ================================================================
+ * BYOVE TARGET DATABASE
+ *
+ * Extended database of all known VBS enclave DLLs that are
+ * interesting from a Bring Your Own Vulnerable Enclave perspective.
+ * Includes DLLs with known CVEs, DLLs with unknown vulnerability
+ * status, and high-value targets with no known vulns (yet).
+ * ================================================================ */
+
+static const ENC_BYOVE_TARGET g_byove_targets[] = {
+
+    /* ---- Microsoft Edge ---- */
+    {
+        L"prefs_enclave_x64.dll",
+        "Microsoft Edge",
+        "Browser preferences enclave protecting saved passwords, "
+        "payment methods, and autofill data via SealSettings/"
+        "UnsealSettings interface",
+        "CVE-2023-36880, CVE-2024-21423",
+        FALSE,                      /* NOT blocklisted */
+        "VULNERABLE",
+        NULL,                       /* No specific encryption noted */
+        "Microsoft-signed enclave EKU",
+        "CRITICAL",
+        "Two independent CVEs, neither blocklisted. BYOVE confirmed "
+        "viable on all Windows builds with VBS enclave support. "
+        "Arbitrary R/W within enclave memory demonstrated.",
+        119, 0, 2151, 97,          /* Fixed version for first CVE */
+        TRUE,
+        FALSE                       /* No strict memory */
+    },
+
+    /* ---- Windows Secure Features ---- */
+    {
+        L"SFAPE.dll",
+        "Windows Secure Features",
+        "Secure Features Application Policy Engine, enforces "
+        "security policies within VTL1 enclave isolation",
+        "CVE-2026-83498",
+        TRUE,                       /* Blocklisted */
+        "VULNERABLE",
+        NULL,
+        "Microsoft-signed enclave EKU",
+        "CRITICAL",
+        "Full 8-step exploit chain documented by Doyensec. "
+        "g_enclaveBase at RVA 0xE86C, credential-context map at "
+        "RVA 0xE060. VTT replacement via vertdll+0x2CCB0/0x2CCB8. "
+        "Blocklisted in VbsSiPolicy.p7b, so BYOVE blocked on "
+        "systems with current policy.",
+        10, 0, 26100, 9444,
+        TRUE,
+        FALSE                       /* No strict memory */
+    },
+
+    /* ---- Windows Recall ---- */
+    {
+        L"snapshot_support.dll",
+        "Windows Recall",
+        "Screenshot capture and processing enclave, handles raw "
+        "screenshot data before encryption",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        "AES-256-GCM",
+        "TPM + VBS sealed keys",
+        "CRITICAL",
+        "Highest-value Recall component: processes raw screenshots "
+        "before encryption. VBS protects data at rest but rendering "
+        "pipeline in VTL0 is the weak point for interception.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE                       /* Strict memory status unknown */
+    },
+    {
+        L"settings_support.dll",
+        "Windows Recall",
+        "Recall settings and configuration enclave, manages "
+        "sensitivity filters and capture scope within VTL1",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        "AES-256-GCM",
+        "TPM + VBS sealed keys",
+        "HIGH",
+        "Manipulating settings could silently expand Recall capture "
+        "scope, disable sensitivity filters, or modify retention "
+        "policies. Lower direct data value but enables escalation.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+    {
+        L"storage_support.dll",
+        "Windows Recall",
+        "Encrypted snapshot storage enclave with complete SQLite "
+        "DB schema visible as plaintext CREATE TABLE statements "
+        "in .rdata section strings",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        "AES-256-GCM",
+        "TPM + VBS sealed keys",
+        "CRITICAL",
+        "Contains full DB schema as plaintext strings, revealing "
+        "table structure for targeted extraction. Manages the "
+        "complete historical screenshot database. Rock solid "
+        "implementation but extremely high value BYOVE target.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+
+    /* ---- SQL Server Always Encrypted ---- */
+    {
+        L"Aetm-enclave.dll",
+        "SQL Server Always Encrypted",
+        "Always Encrypted Trusted Module, performs in-place "
+        "cryptographic operations on encrypted database columns",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        "AES-256 (column encryption key)",
+        "Column Master Key (CMK) hierarchy",
+        "CRITICAL",
+        "Processes plaintext column values during query evaluation "
+        "(pattern matching, range comparisons, sorting). Any VTL1 "
+        "code execution primitive would expose decrypted column "
+        "data. High-value target in enterprise environments.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+
+    /* ---- Windows Search ---- */
+    {
+        L"sfsenclave.dll",
+        "Windows Search",
+        "Secure features enclave for Windows Search, handles "
+        "protected search indexing operations",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        NULL,
+        NULL,
+        "MEDIUM",
+        "Limited public documentation. Present on modern Windows 11 "
+        "builds. Search index contains file metadata and content "
+        "snippets. Lower value than credential or screenshot targets.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+
+    /* ---- vertdll.dll (VTL1 system runtime) ---- */
+    {
+        L"vertdll.dll",
+        "Windows VTL1 Runtime",
+        "VTL1 system runtime loaded into every VBS enclave, provides "
+        "enclave-safe API surface including VertValidTargetTable",
+        NULL,                       /* No CVE (the VTT is by design) */
+        FALSE,
+        "UNKNOWN",
+        NULL,
+        NULL,
+        "HIGH",
+        "Contains the VertValidTargetTable at offsets +0x2CCB0 and "
+        "+0x2CCB8. Not a BYOVE target per se (always loaded), but "
+        "critical for VTT replacement attacks. The VTT pointer pair "
+        "is writable from within the enclave, enabling code reuse.",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+
+    /* ---- ucrtbase_enclave.dll (VTL1 C runtime) ---- */
+    {
+        L"ucrtbase_enclave.dll",
+        "Windows VTL1 C Runtime",
+        "Universal C Runtime for VTL1 enclaves, provides standard "
+        "C library functions within enclave context",
+        NULL,                       /* No CVE */
+        FALSE,
+        "UNKNOWN",
+        NULL,
+        NULL,
+        "LOW",
+        "Support runtime, always loaded with vertdll.dll. Limited "
+        "direct attack value but useful for gadget hunting (ROP/JOP "
+        "chains within VTL1 address space).",
+        0, 0, 0, 0,
+        FALSE,
+        FALSE
+    },
+};
+
+#define ENC_BYOVE_TARGET_COUNT \
+    (sizeof(g_byove_targets) / sizeof(g_byove_targets[0]))
+
+
+/* ================================================================
+ * SFAPE EXPLOIT CHAIN (CVE-2026-83498)
+ *
+ * Full 8-step exploit chain as documented by Doyensec.
+ * Demonstrates VTL1 code execution via VTT replacement and
+ * RtlCaptureContext+NtContinue gadget chain.
+ * ================================================================ */
+
+static const ENC_EXPLOIT_CHAIN_STEP g_sfape_exploit_chain[] = {
+    {
+        1,
+        "Enclave Base Leak",
+        "Trigger an enclave callout that leaks the g_enclaveBase "
+        "address. This global variable at RVA 0xE86C holds the "
+        "base address of the SFAPE enclave in VTL1 virtual memory. "
+        "The leak occurs through a side channel in the callout "
+        "return value or via an information disclosure in the "
+        "enclave interface.",
+        "g_enclaveBase (SFAPE.dll)",
+        "RVA 0xE86C",
+        "Code execution in host process (VTL0)",
+        "Knowledge of SFAPE enclave base address in VTL1"
+    },
+    {
+        2,
+        "Credential Context Map Location",
+        "Using the leaked enclave base, calculate the address of "
+        "the credential-context map at base + RVA 0xE060. This "
+        "map stores credential handles and their associated "
+        "enclave contexts, providing targets for corruption.",
+        "credential-context map (SFAPE.dll)",
+        "RVA 0xE060",
+        "Enclave base address known from step 1",
+        "Address of credential context map in VTL1"
+    },
+    {
+        3,
+        "Memory Corruption Trigger",
+        "Exploit the memory corruption vulnerability in SFAPE.dll "
+        "to achieve a controlled write primitive within the enclave. "
+        "The corruption allows overwriting pointers in the "
+        "credential-context map, which will be used to redirect "
+        "execution flow in subsequent steps.",
+        "SFAPE.dll enclave interface",
+        NULL,
+        "Credential context map address from step 2",
+        "Arbitrary write primitive within VTL1 enclave memory"
+    },
+    {
+        4,
+        "VTT Pointer Identification",
+        "Locate the VertValidTargetTable pointer pair in vertdll.dll "
+        "at offsets +0x2CCB0 and +0x2CCB8. These two pointers define "
+        "the start and end of the valid call target table that the "
+        "VTL1 runtime uses to validate enclave callout destinations.",
+        "vertdll.dll VTT pointers",
+        "+0x2CCB0 (start), +0x2CCB8 (end)",
+        "vertdll.dll base address (always at known offset in enclave)",
+        "Exact addresses of VTT pointer pair"
+    },
+    {
+        5,
+        "Build Replacement VTT",
+        "Allocate writable memory within the enclave (not RWX, since "
+        "ACG blocks executable allocation) and construct a replacement "
+        "VertValidTargetTable. The replacement table contains entries "
+        "pointing to RtlCaptureContext as the first gadget in the "
+        "control flow hijack chain.",
+        "Writable enclave memory region",
+        NULL,
+        "Write primitive from step 3",
+        "Replacement VTT built in writable enclave memory"
+    },
+    {
+        6,
+        "VTT Pointer Replacement",
+        "Use the write primitive to overwrite the vertdll.dll VTT "
+        "pointer pair at +0x2CCB0/+0x2CCB8 with pointers to the "
+        "replacement table from step 5. After this, the VTL1 runtime "
+        "will validate call targets against the attacker-controlled "
+        "table instead of the legitimate VTT.",
+        "vertdll+0x2CCB0 / vertdll+0x2CCB8",
+        "+0x2CCB0, +0x2CCB8",
+        "Replacement VTT from step 5, write primitive from step 3",
+        "VTL1 control flow validation redirected to attacker table"
+    },
+    {
+        7,
+        "RtlCaptureContext + NtContinue Gadget",
+        "Trigger an enclave callout that now resolves through the "
+        "replacement VTT to RtlCaptureContext. This captures the "
+        "current register state (including RIP, RSP, and all GPRs) "
+        "into a CONTEXT structure. The attacker then modifies the "
+        "saved RIP in the CONTEXT to point to any existing VTL1 "
+        "function and sets up to 16 arguments in the appropriate "
+        "registers (RCX, RDX, R8, R9) and stack slots. Calling "
+        "NtContinue with the modified CONTEXT resumes execution "
+        "at the target function with attacker-controlled arguments.",
+        "RtlCaptureContext -> NtContinue",
+        NULL,
+        "VTT replacement from step 6",
+        "Arbitrary VTL1 function calls with 0-16 arguments"
+    },
+    {
+        8,
+        "Secret Exfiltration via EnclaveCopy",
+        "With arbitrary VTL1 function call capability, invoke "
+        "EnclaveCopyOutOfEnclave (backed by Secure Kernel service "
+        "0x08000019) to copy sensitive data from enclave memory "
+        "into VTL0-accessible buffers. This includes sealed "
+        "credentials, encryption keys, and any other secret data "
+        "protected by the enclave. The copied data can then be "
+        "read normally from VTL0.",
+        "EnclaveCopyOutOfEnclave (SK service 0x08000019)",
+        NULL,
+        "Arbitrary VTL1 function calls from step 7",
+        "Complete exfiltration of VTL1-protected secrets to VTL0"
+    },
+};
+
+#define ENC_SFAPE_CHAIN_COUNT \
+    (sizeof(g_sfape_exploit_chain) / sizeof(g_sfape_exploit_chain[0]))
+
+
+/* ================================================================
+ * EDR VISIBILITY MATRIX
+ *
+ * Documents what EDR and security tools can and cannot observe
+ * when VBS enclaves are in use. This is the fundamental detection
+ * gap that makes enclaves valuable for offensive operations.
+ * ================================================================ */
+
+static const ENC_EDR_VISIBILITY_ENTRY g_edr_visibility[] = {
+
+    /* ---- Visible activities ---- */
+    {
+        "Win32 API calls from host process",
+        TRUE,
+        "CreateEnclave, LoadEnclaveImage, InitializeEnclave, "
+        "CallEnclave, DeleteEnclave, and all other Win32 APIs "
+        "called by the VTL0 host process are fully visible to "
+        "user-mode hooks and ETW tracing",
+        "User-mode API hooks, ETW syscall tracing, "
+        "Microsoft-Windows-Threat-Intelligence provider",
+        "Attackers use direct syscalls to bypass user-mode hooks, "
+        "but ETW at the kernel level still captures the calls"
+    },
+    {
+        "DLL loads (including enclave DLLs)",
+        TRUE,
+        "Loading enclave DLLs via LoadLibrary triggers standard "
+        "DLL load notifications. The DLL path, hash, and signing "
+        "status are all visible to EDR kernel callbacks",
+        "PsSetLoadImageNotifyRoutine kernel callback, ETW "
+        "image load events, Sysmon Event ID 7",
+        "BYOVE DLLs are legitimately signed, so signature checks "
+        "alone will not flag them. Path-based detection is needed"
+    },
+    {
+        "Network I/O from host process",
+        TRUE,
+        "All network communication goes through VTL0 socket APIs. "
+        "The enclave cannot directly access the network. Any data "
+        "sent or received passes through VTL0 buffers that EDR "
+        "can inspect",
+        "Network filter drivers (WFP), socket API hooks, "
+        "ETW network provider",
+        "Enclave encrypts data before passing to VTL0 for "
+        "transmission, making content inspection ineffective"
+    },
+    {
+        "File and registry I/O",
+        TRUE,
+        "Enclaves cannot directly access files or registry. All "
+        "persistent I/O goes through VTL0 APIs that EDR monitors. "
+        "Sealed data blobs written to disk are visible as file "
+        "writes, though their contents are encrypted",
+        "Minifilter drivers, registry callbacks, ETW file/reg "
+        "providers, Sysmon Event IDs 11, 12, 13",
+        "Sealed data blobs are opaque, so EDR sees the write but "
+        "cannot inspect the plaintext content"
+    },
+
+    /* ---- Invisible activities ---- */
+    {
+        "Enclave internal execution flow",
+        FALSE,
+        "Code executing within VTL1 enclave memory is completely "
+        "invisible to VTL0, including EDR kernel components. No "
+        "user-mode or kernel-mode hook can intercept VTL1 code "
+        "execution. Function calls within the enclave, branch "
+        "decisions, and internal state transitions are unobservable",
+        NULL,
+        "This is the fundamental security property that makes "
+        "enclaves useful for offense: VTL0 Ring 0 (kernel) has "
+        "strictly lower privilege than VTL1 Ring 3 (enclave)"
+    },
+    {
+        "Enclave memory contents",
+        FALSE,
+        "Memory pages mapped into the VTL1 address space cannot be "
+        "read by any VTL0 component, regardless of privilege level. "
+        "Even a kernel driver with arbitrary read capabilities "
+        "cannot access VTL1 pages. Memory scanners, YARA rules, "
+        "and memory forensics tools are completely blind to enclave "
+        "memory contents",
+        NULL,
+        "Shellcode, keys, credentials, and any other sensitive data "
+        "stored in VTL1 memory is permanently hidden from VTL0 "
+        "security tooling for the lifetime of the enclave"
+    },
+    {
+        "Sealed data plaintext",
+        FALSE,
+        "Data encrypted via EnclaveSealData is sealed with keys "
+        "derived from the enclave measurement and TPM platform key. "
+        "The resulting ciphertext blob can be observed when written "
+        "to disk, but the plaintext is never exposed in VTL0 memory "
+        "and cannot be decrypted without the specific enclave",
+        NULL,
+        "Provides tamper-resistant persistent storage: even with "
+        "full disk access, the sealed data cannot be decrypted "
+        "without loading the same enclave on the same machine"
+    },
+    {
+        "Cryptographic key material within enclave",
+        FALSE,
+        "Encryption keys generated or imported into the enclave "
+        "exist only in VTL1 memory. Key derivation, encryption, "
+        "and decryption operations using these keys are invisible "
+        "to VTL0. EDR cannot extract keys from enclave memory even "
+        "with SYSTEM or kernel privileges",
+        NULL,
+        "C2 implants can generate session keys inside the enclave, "
+        "ensuring that even if the VTL0 implant is captured, the "
+        "communication keys cannot be recovered for decryption of "
+        "past or future traffic"
+    },
+};
+
+#define ENC_EDR_VISIBILITY_COUNT \
+    (sizeof(g_edr_visibility) / sizeof(g_edr_visibility[0]))
+
+
+/* ================================================================
+ * ANTI-FORENSICS TECHNIQUE CATALOG
+ *
+ * Techniques that leverage VBS enclave properties to defeat
+ * forensic analysis, incident response, and security tooling.
+ * ================================================================ */
+
+static const ENC_ANTIFORENSIC_TECHNIQUE g_antiforensic_techniques[] = {
+    {
+        "PEB BeingDebugged Check from Enclave",
+        "anti-debugging",
+        "Read the Process Environment Block (PEB) BeingDebugged "
+        "flag from within the enclave context. While the PEB is "
+        "in VTL0 memory, the enclave can access it via enclave-safe "
+        "imports that read the host process PEB. If a debugger is "
+        "detected, the enclave can zero its secrets and refuse to "
+        "operate, making dynamic analysis difficult.",
+        "NtQueryInformationProcess (enclave-safe import)",
+        "MODERATE",
+        "T1622"
+    },
+    {
+        "RDTSC Timing Between Enclave Calls",
+        "anti-debugging",
+        "Use RDTSC/RDTSCP instructions to measure cycle counts "
+        "between enclave entry and exit. Single-stepping through "
+        "enclave code introduces measurable timing delays (10-100x "
+        "slower than native execution). By comparing measured "
+        "cycles against expected baselines, the enclave can detect "
+        "debugging and alter its behavior accordingly.",
+        "RDTSC/RDTSCP (available within enclave)",
+        "HARD",
+        "T1622"
+    },
+    {
+        "EnclaveSealData for Persistent Encrypted Storage",
+        "persistence",
+        "Use EnclaveSealData to encrypt configuration, keys, or "
+        "implant state data tied to the enclave identity and TPM. "
+        "The sealed blob is stored on disk as an opaque ciphertext "
+        "file. Only the same enclave running on the same machine "
+        "can unseal it. Forensic tools cannot decrypt the blob "
+        "even with full disk access and admin privileges.",
+        "EnclaveSealData / EnclaveUnsealData",
+        "NONE",
+        "T1027"
+    },
+    {
+        "Enclave Memory Wipe on Detection",
+        "anti-forensics",
+        "When anti-debugging or anti-analysis checks trigger, the "
+        "enclave securely wipes all sensitive data in VTL1 memory "
+        "(keys, credentials, plaintext payloads) using volatile "
+        "writes that cannot be captured by VTL0 memory forensics. "
+        "Since VTL0 cannot read VTL1 pages, there is no way to "
+        "snapshot enclave memory before the wipe completes.",
+        "SecureZeroMemory (within enclave)",
+        "NONE",
+        "T1070"
+    },
+    {
+        "Enclave-Based Key Derivation",
+        "crypto-evasion",
+        "Perform all key derivation functions (HKDF, PBKDF2, etc.) "
+        "exclusively within the enclave. The master key never leaves "
+        "VTL1 memory, and derived session keys are passed to VTL0 "
+        "only as opaque handles that the enclave interprets. Even if "
+        "VTL0 memory is fully dumped, only encrypted traffic and "
+        "opaque key handles are visible.",
+        "BCryptDeriveKey (enclave-safe import)",
+        "NONE",
+        "T1573"
+    },
+    {
+        "Enclave-Mediated C2 Channel Encryption",
+        "command-and-control",
+        "Route all C2 traffic encryption/decryption through the "
+        "enclave. The VTL0 implant passes raw ciphertext into the "
+        "enclave via CallEnclave, which decrypts, processes, and "
+        "re-encrypts the response. Network inspection sees only "
+        "ciphertext, and memory forensics on VTL0 sees only "
+        "ciphertext buffers, never plaintext commands or responses.",
+        "CallEnclave / EnclaveCopyIntoEnclave",
+        "NONE",
+        "T1573"
+    },
+};
+
+#define ENC_ANTIFORENSIC_COUNT \
+    (sizeof(g_antiforensic_techniques) / sizeof(g_antiforensic_techniques[0]))
 
 
 /* ================================================================
@@ -2048,10 +2954,11 @@ static void phase3_vuln_check(void)
     }
 
     {
-        char db_count_buf[32];
+        char db_count_buf[64];
         _snprintf(db_count_buf, sizeof(db_count_buf),
-                  "%u CVEs across %u DLLs",
-                  (unsigned)ENC_VULN_DB_COUNT, 2);
+                  "%u entries across %u DLLs (%u BYOVE targets tracked)",
+                  (unsigned)ENC_VULN_DB_COUNT, 8,
+                  (unsigned)ENC_BYOVE_TARGET_COUNT);
         db_count_buf[sizeof(db_count_buf) - 1] = '\0';
         print_status("Vulnerability Database", db_count_buf, STATUS_INFO);
     }
@@ -2078,6 +2985,39 @@ static void phase3_vuln_check(void)
 
             any_match = TRUE;
             enc_wchar_to_char(filename, name_narrow, sizeof(name_narrow));
+
+            /*
+             * Entries with NULL CVE are high-value BYOVE targets
+             * with no known vulnerability. Report them as tracked
+             * targets but skip version comparison.
+             */
+            if (!g_vuln_db[j].cve) {
+                print_status(name_narrow,
+                             "TRACKED (no known CVE, high-value target)",
+                             STATUS_INFO);
+                if (g_vuln_db[j].component) {
+                    print_status("  Component", g_vuln_db[j].component,
+                                 STATUS_INFO);
+                }
+                if (g_vuln_db[j].attack_value) {
+                    print_status("  Attack Value", g_vuln_db[j].attack_value,
+                                 STATUS_INFO);
+                }
+                if (g_vuln_db[j].encryption_scheme) {
+                    print_status("  Encryption", g_vuln_db[j].encryption_scheme,
+                                 STATUS_INFO);
+                }
+                print_status("  Blocklisted",
+                             g_vuln_db[j].is_blocklisted ? "YES" : "NO",
+                             g_vuln_db[j].is_blocklisted
+                                 ? STATUS_SECURE : STATUS_INFO);
+                print_finding("INFO",
+                    "High-Value BYOVE Target Identified",
+                    g_vuln_db[j].impact);
+                if (!g_json_mode)
+                    printf("\n");
+                continue;
+            }
 
             /* Check if the installed version is vulnerable */
             if (g_enclaves[i].version_valid) {
@@ -2264,6 +3204,43 @@ static void phase4_byove_assessment(void)
 
         enc_wchar_to_char(g_vuln_db[j].dll_name,
                           name_narrow, sizeof(name_narrow));
+
+        /*
+         * Entries with NULL CVE are high-value targets with no
+         * known vulnerability. Report them separately in the
+         * BYOVE target assessment.
+         */
+        if (!g_vuln_db[j].cve) {
+            print_status(name_narrow, "BYOVE HIGH-VALUE TARGET",
+                         STATUS_INFO);
+            print_status("  CVE", "None (no known vulnerability)",
+                         STATUS_INFO);
+            if (g_vuln_db[j].component) {
+                print_status("  Component", g_vuln_db[j].component,
+                             STATUS_INFO);
+            }
+            if (g_vuln_db[j].attack_value) {
+                char val_buf[ENC_NARROW_BUF];
+                _snprintf(val_buf, sizeof(val_buf),
+                          "%s attack value", g_vuln_db[j].attack_value);
+                val_buf[sizeof(val_buf) - 1] = '\0';
+                print_status("  Target Value", val_buf, STATUS_INFO);
+            }
+            print_status("  Blocklist Status",
+                         "NOT blocklisted (no vuln to block)",
+                         STATUS_INFO);
+            if (g_vuln_db[j].encryption_scheme) {
+                print_status("  Encryption", g_vuln_db[j].encryption_scheme,
+                             STATUS_INFO);
+            }
+            print_finding("INFO",
+                "High-Value BYOVE Target",
+                g_vuln_db[j].impact);
+
+            if (!g_json_mode)
+                printf("\n");
+            continue;
+        }
 
         if (!g_vuln_db[j].is_blocklisted) {
             /*
@@ -2498,6 +3475,367 @@ static void phase5_attack_surface(void)
     if (!g_json_mode)
         printf("\n");
 
+    /* ---- SFAPE Exploit Chain (CVE-2026-83498) ---- */
+
+    print_separator();
+    print_progress("Doyensec SFAPE Exploit Chain (CVE-2026-83498)");
+    if (!g_json_mode)
+        printf("\n");
+
+    {
+        const char *chain_cols[] = {
+            "Step", "Technique", "Target", "Outcome"
+        };
+
+        print_table_header(chain_cols, 4);
+
+        for (i = 0; i < (int)ENC_SFAPE_CHAIN_COUNT; i++) {
+            char step_str[8];
+            const char *row[4];
+
+            _snprintf(step_str, sizeof(step_str), "%d",
+                      g_sfape_exploit_chain[i].step_number);
+            step_str[sizeof(step_str) - 1] = '\0';
+
+            row[0] = step_str;
+            row[1] = g_sfape_exploit_chain[i].technique;
+            row[2] = g_sfape_exploit_chain[i].target
+                         ? g_sfape_exploit_chain[i].target : "(N/A)";
+            row[3] = g_sfape_exploit_chain[i].outcome;
+
+            print_table_row(row, 4);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* Detailed chain steps */
+    for (i = 0; i < (int)ENC_SFAPE_CHAIN_COUNT; i++) {
+        char step_title[ENC_NARROW_BUF];
+
+        _snprintf(step_title, sizeof(step_title),
+                  "Step %d: %s",
+                  g_sfape_exploit_chain[i].step_number,
+                  g_sfape_exploit_chain[i].technique);
+        step_title[sizeof(step_title) - 1] = '\0';
+
+        print_finding("INFO", step_title,
+                      g_sfape_exploit_chain[i].description);
+
+        if (g_sfape_exploit_chain[i].rva_or_offset) {
+            print_status("  RVA/Offset",
+                         g_sfape_exploit_chain[i].rva_or_offset,
+                         STATUS_INFO);
+        }
+        if (g_sfape_exploit_chain[i].precondition) {
+            print_status("  Precondition",
+                         g_sfape_exploit_chain[i].precondition,
+                         STATUS_INFO);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* ---- BYOVE Target Database ---- */
+
+    print_separator();
+    print_progress("Extended BYOVE Target Database");
+    if (!g_json_mode)
+        printf("\n");
+
+    {
+        char target_count_buf[64];
+        _snprintf(target_count_buf, sizeof(target_count_buf),
+                  "%u enclave DLLs tracked across %u components",
+                  (unsigned)ENC_BYOVE_TARGET_COUNT, 7);
+        target_count_buf[sizeof(target_count_buf) - 1] = '\0';
+        print_status("BYOVE Targets", target_count_buf, STATUS_INFO);
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    {
+        const char *byove_cols[] = {
+            "#", "DLL Name", "Component", "Vuln Status",
+            "Value", "Blocklisted"
+        };
+
+        print_table_header(byove_cols, 6);
+
+        for (i = 0; i < (int)ENC_BYOVE_TARGET_COUNT; i++) {
+            char num_str[8];
+            char name_narrow[ENC_NARROW_BUF];
+            const char *row[6];
+
+            _snprintf(num_str, sizeof(num_str), "%d", i + 1);
+            num_str[sizeof(num_str) - 1] = '\0';
+
+            enc_wchar_to_char(g_byove_targets[i].dll_name,
+                              name_narrow, sizeof(name_narrow));
+
+            row[0] = num_str;
+            row[1] = name_narrow;
+            row[2] = g_byove_targets[i].component;
+            row[3] = g_byove_targets[i].vuln_status;
+            row[4] = g_byove_targets[i].attack_value;
+            row[5] = g_byove_targets[i].is_blocklisted ? "YES" : "NO";
+
+            print_table_row(row, 6);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* Detailed BYOVE target findings */
+    for (i = 0; i < (int)ENC_BYOVE_TARGET_COUNT; i++) {
+        char name_narrow[ENC_NARROW_BUF];
+        char target_title[ENC_NARROW_BUF];
+
+        enc_wchar_to_char(g_byove_targets[i].dll_name,
+                          name_narrow, sizeof(name_narrow));
+
+        _snprintf(target_title, sizeof(target_title),
+                  "BYOVE Target: %s (%s)",
+                  name_narrow,
+                  g_byove_targets[i].component);
+        target_title[sizeof(target_title) - 1] = '\0';
+
+        print_finding(
+            strcmp(g_byove_targets[i].attack_value, "CRITICAL") == 0
+                ? "CRITICAL"
+                : (strcmp(g_byove_targets[i].attack_value, "HIGH") == 0
+                    ? "HIGH" : "MEDIUM"),
+            target_title,
+            g_byove_targets[i].attack_notes);
+
+        if (g_byove_targets[i].encryption_scheme) {
+            print_status("  Encryption",
+                         g_byove_targets[i].encryption_scheme,
+                         STATUS_INFO);
+        }
+        if (g_byove_targets[i].key_protection) {
+            print_status("  Key Protection",
+                         g_byove_targets[i].key_protection,
+                         STATUS_INFO);
+        }
+        if (g_byove_targets[i].cve) {
+            print_status("  Known CVE(s)",
+                         g_byove_targets[i].cve,
+                         STATUS_VULNERABLE);
+        }
+        if (!g_byove_targets[i].strict_memory) {
+            print_status("  Strict Memory",
+                         "NOT ENFORCED (pointer attacks viable)",
+                         STATUS_VULNERABLE);
+        } else {
+            print_status("  Strict Memory",
+                         "ENFORCED (SDK 10.0.26100.3624+)",
+                         STATUS_SECURE);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* ---- EDR Visibility Matrix ---- */
+
+    print_separator();
+    print_progress("EDR Visibility Matrix");
+    if (!g_json_mode)
+        printf("\n");
+
+    {
+        const char *vis_cols[] = {
+            "#", "Activity", "Visible?", "Detail"
+        };
+
+        print_table_header(vis_cols, 4);
+
+        for (i = 0; i < (int)ENC_EDR_VISIBILITY_COUNT; i++) {
+            char num_str[8];
+            const char *row[4];
+
+            _snprintf(num_str, sizeof(num_str), "%d", i + 1);
+            num_str[sizeof(num_str) - 1] = '\0';
+
+            row[0] = num_str;
+            row[1] = g_edr_visibility[i].activity;
+            row[2] = g_edr_visibility[i].visible_to_edr
+                         ? "VISIBLE" : "INVISIBLE";
+            row[3] = g_edr_visibility[i].visibility_detail;
+
+            print_table_row(row, 4);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* Detailed EDR visibility findings */
+    for (i = 0; i < (int)ENC_EDR_VISIBILITY_COUNT; i++) {
+        char vis_title[ENC_NARROW_BUF];
+
+        _snprintf(vis_title, sizeof(vis_title),
+                  "%s: %s",
+                  g_edr_visibility[i].visible_to_edr
+                      ? "Visible" : "INVISIBLE",
+                  g_edr_visibility[i].activity);
+        vis_title[sizeof(vis_title) - 1] = '\0';
+
+        print_finding(
+            g_edr_visibility[i].visible_to_edr ? "INFO" : "HIGH",
+            vis_title,
+            g_edr_visibility[i].visibility_detail);
+
+        if (g_edr_visibility[i].detection_method) {
+            print_status("  Detection",
+                         g_edr_visibility[i].detection_method,
+                         STATUS_INFO);
+        }
+        if (g_edr_visibility[i].evasion_note) {
+            print_status("  Evasion Note",
+                         g_edr_visibility[i].evasion_note,
+                         STATUS_VULNERABLE);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* ---- Anti-Forensics Technique Catalog ---- */
+
+    print_separator();
+    print_progress("Enclave Anti-Forensics Techniques");
+    if (!g_json_mode)
+        printf("\n");
+
+    {
+        const char *af_cols[] = {
+            "#", "Technique", "Category", "Detection Difficulty"
+        };
+
+        print_table_header(af_cols, 4);
+
+        for (i = 0; i < (int)ENC_ANTIFORENSIC_COUNT; i++) {
+            char num_str[8];
+            const char *row[4];
+
+            _snprintf(num_str, sizeof(num_str), "%d", i + 1);
+            num_str[sizeof(num_str) - 1] = '\0';
+
+            row[0] = num_str;
+            row[1] = g_antiforensic_techniques[i].name;
+            row[2] = g_antiforensic_techniques[i].category;
+            row[3] = g_antiforensic_techniques[i].detection_difficulty;
+
+            print_table_row(row, 4);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* Detailed anti-forensics findings */
+    for (i = 0; i < (int)ENC_ANTIFORENSIC_COUNT; i++) {
+        char af_title[ENC_NARROW_BUF];
+
+        _snprintf(af_title, sizeof(af_title),
+                  "Anti-Forensics: %s",
+                  g_antiforensic_techniques[i].name);
+        af_title[sizeof(af_title) - 1] = '\0';
+
+        print_finding(
+            strcmp(g_antiforensic_techniques[i].detection_difficulty,
+                   "NONE") == 0
+                ? "CRITICAL"
+                : (strcmp(g_antiforensic_techniques[i].detection_difficulty,
+                          "HARD") == 0
+                    ? "HIGH" : "MEDIUM"),
+            af_title,
+            g_antiforensic_techniques[i].description);
+
+        if (g_antiforensic_techniques[i].enclave_api) {
+            print_status("  Enclave API",
+                         g_antiforensic_techniques[i].enclave_api,
+                         STATUS_INFO);
+        }
+        if (g_antiforensic_techniques[i].mitre_id) {
+            char mitre_buf[64];
+            _snprintf(mitre_buf, sizeof(mitre_buf),
+                      "MITRE ATT&CK: %s",
+                      g_antiforensic_techniques[i].mitre_id);
+            mitre_buf[sizeof(mitre_buf) - 1] = '\0';
+            print_status("  Reference", mitre_buf, STATUS_INFO);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
+    /* ---- Strict Memory Policy Check ---- */
+
+    print_separator();
+    print_progress("Strict Memory Policy Assessment");
+    if (!g_json_mode)
+        printf("\n");
+
+    print_finding("HIGH",
+        "IMAGE_ENCLAVE_POLICY_STRICT_MEMORY Assessment",
+        "SDK 10.0.26100.3624 introduced the STRICT_MEMORY policy flag "
+        "(bit 0x2 in PolicyFlags). When set, the enclave loader enforces "
+        "W^X within the enclave address space, preventing simultaneous "
+        "write and execute permissions. Most existing enclave DLLs were "
+        "compiled before this SDK version and do NOT set this flag, "
+        "leaving them vulnerable to pointer-based code reuse attacks "
+        "(VTT replacement, vtable corruption, return address overwrite). "
+        "Detection: check each enclave DLL's PolicyFlags for bit 0x2.");
+
+    /* Report strict memory status for found enclaves */
+    {
+        int strict_count = 0;
+        int non_strict_count = 0;
+
+        for (i = 0; i < (int)g_enclave_count; i++) {
+            char name_narrow[ENC_NARROW_BUF];
+            const WCHAR *filename = enc_extract_filename(g_enclaves[i].path);
+            enc_wchar_to_char(filename, name_narrow, sizeof(name_narrow));
+
+            if (g_enclaves[i].policy_flags & ENC_POLICY_STRICT_MEMORY) {
+                strict_count++;
+                print_status(name_narrow,
+                             "STRICT_MEMORY enabled",
+                             STATUS_SECURE);
+            } else {
+                non_strict_count++;
+                print_status(name_narrow,
+                             "STRICT_MEMORY NOT set (pointer attacks viable)",
+                             STATUS_VULNERABLE);
+            }
+        }
+
+        if (g_enclave_count > 0) {
+            char strict_summary[ENC_NARROW_BUF];
+            _snprintf(strict_summary, sizeof(strict_summary),
+                      "%d/%lu enclaves enforce strict memory",
+                      strict_count, g_enclave_count);
+            strict_summary[sizeof(strict_summary) - 1] = '\0';
+            print_status("Strict Memory Summary", strict_summary,
+                         non_strict_count > 0
+                             ? STATUS_VULNERABLE : STATUS_SECURE);
+        } else {
+            print_status("Strict Memory Summary",
+                         "No enclaves found to assess",
+                         STATUS_INFO);
+        }
+    }
+
+    if (!g_json_mode)
+        printf("\n");
+
     /* ---- Overall Risk Assessment ---- */
 
     print_separator();
@@ -2606,10 +3944,12 @@ void vtlzero_enclave_enumerate(void)
     {
         char final_buf[ENC_NARROW_BUF];
         _snprintf(final_buf, sizeof(final_buf),
-                  "%lu DLLs scanned, %lu enclave(s) found, %lu CVEs checked",
+                  "%lu DLLs scanned, %lu enclave(s) found, "
+                  "%lu vuln DB entries, %lu BYOVE targets tracked",
                   g_total_dlls_scanned,
                   g_enclave_count,
-                  (unsigned long)ENC_VULN_DB_COUNT);
+                  (unsigned long)ENC_VULN_DB_COUNT,
+                  (unsigned long)ENC_BYOVE_TARGET_COUNT);
         final_buf[sizeof(final_buf) - 1] = '\0';
         print_status("Summary", final_buf, STATUS_INFO);
     }

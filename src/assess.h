@@ -7,7 +7,7 @@
  *     #include "assess.h"
  *     int score = vtlzero_assess_full();
  *
- * Performs 33 security checks across six categories, calculates
+ * Performs 38 security checks across six categories, calculates
  * a weighted security score (0-100), enumerates viable attack
  * paths based on the system's current state, and renders an
  * executive summary with prioritized findings and remediations.
@@ -25,8 +25,8 @@ extern "C" {
 /* ----------------------------------------------------------------
  * Constants
  * ---------------------------------------------------------------- */
-#define ASSESS_MAX_CHECKS       40
-#define ASSESS_MAX_ATTACKS      20
+#define ASSESS_MAX_CHECKS       48
+#define ASSESS_MAX_ATTACKS      24
 #define ASSESS_MAX_FINDINGS     64
 #define ASSESS_CHECK_NAME_LEN   128
 #define ASSESS_CHECK_VALUE_LEN  256
@@ -54,11 +54,11 @@ typedef enum _VTLZERO_RATING {
  * ---------------------------------------------------------------- */
 typedef enum _CHECK_CATEGORY {
     CAT_VBS_CORE    = 0,    /* VBS core configuration (10 checks)    */
-    CAT_HVCI        = 1,    /* HVCI and code integrity (5 checks)    */
-    CAT_CREDGUARD   = 2,    /* Credential Guard (5 checks)           */
+    CAT_HVCI        = 1,    /* HVCI and code integrity (8 checks)    */
+    CAT_CREDGUARD   = 2,    /* Credential Guard (6 checks)           */
     CAT_BOOT        = 3,    /* Boot configuration (5 checks)         */
     CAT_DOWNGRADE   = 4,    /* Downgrade protection (5 checks)       */
-    CAT_BLOCKLIST   = 5,    /* Blocklist and driver (3 checks)       */
+    CAT_BLOCKLIST   = 5,    /* Blocklist and driver (4 checks)       */
     CAT_COUNT       = 6
 } CHECK_CATEGORY;
 
@@ -69,7 +69,7 @@ typedef enum _CHECK_CATEGORY {
  * the output module's STATUS_* codes for display coloring.
  * ---------------------------------------------------------------- */
 typedef struct _CHECK_RESULT {
-    int             id;                             /* 1-33          */
+    int             id;                             /* 1-38          */
     CHECK_CATEGORY  category;
     char            name[ASSESS_CHECK_NAME_LEN];    /* short label   */
     char            value[ASSESS_CHECK_VALUE_LEN];  /* detail text   */
@@ -141,6 +141,13 @@ typedef struct _ASSESS_RESULT {
     int             hvci_enforced;      /* quick-access flag       */
     int             cg_active;          /* quick-access flag       */
     int             secure_boot_on;     /* quick-access flag       */
+
+    /* Extended metadata (R&D checks 34-38) */
+    int             kcet_enforced;      /* kCET actually active    */
+    int             kdp_pool_active;    /* KDP Pool on 26H2+       */
+    int             btr_present;        /* BTR.sys on disk          */
+    int             ksld_present;       /* KslD.sys on disk         */
+    int             vtrp_supported;     /* VT-rp/HLAT in hardware  */
 } ASSESS_RESULT;
 
 /* ----------------------------------------------------------------
@@ -153,9 +160,9 @@ typedef struct _ASSESS_RESULT {
  * The flagship entry point. Runs all four assessment phases and
  * renders the complete executive report to stdout:
  *
- *   Phase 1: Execute 33 security checks across 6 categories
+ *   Phase 1: Execute 38 security checks across 6 categories
  *   Phase 2: Calculate weighted security score (0-100)
- *   Phase 3: Enumerate viable attack paths (14 known paths)
+ *   Phase 3: Enumerate viable attack paths (22 known paths)
  *   Phase 4: Render executive summary with ASCII gauge,
  *            color-coded findings, and remediations
  *

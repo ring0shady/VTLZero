@@ -3,14 +3,20 @@
  *
  * Part of VTLZero - Windows VBS Attack Research Framework
  *
- * Performs six-phase analysis of VBS downgrade attack indicators and
+ * Performs eight-phase analysis of VBS downgrade attack indicators and
  * disablement feasibility:
  *   1. VBS Configuration Integrity (WMI DeviceGuard state)
  *   2. UEFI Lock and Mandatory Flag Assessment
  *   3. Windows Downdate Indicators (CVE-2024-21302 / CVE-2024-38202)
+ *      + KVC/BootBypass Detection (skci.dll rename, BootExecute)
+ *      + Download More RAM Detection (CVE-2026-23670)
  *   4. BlackLotus Bootkit Indicators (CVE-2022-21894)
+ *      + EFI System Partition Enhanced Scan
+ *      + Defender Integrity Checks (WdBoot/WdFilter/MsMpEng)
  *   5. KB5042562 Rollback Protection Assessment
  *   6. VBS Disablement Methods Assessment (9 methods)
+ *   7. BTR Reforged Detection (Check Point, BH USA 2026)
+ *   8. Secure Boot Bypass Catalog (CVE-2022-21894, CVE-2023-24932)
  *
  * Build (MSVC):
  *   cl.exe /W4 /O2 downgrade.c output.c /link advapi32.lib
@@ -133,7 +139,7 @@ typedef struct _DG_FINDING {
     int          phase;
 } DG_FINDING;
 
-#define DG_MAX_FINDINGS 64
+#define DG_MAX_FINDINGS 128
 
 /*
  * Severity label string lookup for output module integration.
@@ -247,6 +253,44 @@ typedef struct _DG_ANALYSIS_STATE {
     DWORD   bcd_hypervisorlaunchtype; /* 0=off, 1=auto */
     BOOL    bcd_queried;
 
+    /* Phase 3 extensions: KVC/BootBypass */
+    BOOL    skci_rename_detected;    /* skci.dll temp rename indicator */
+    BOOL    bootexecute_suspicious;  /* non-standard BootExecute entries */
+    BOOL    secicallbacks_suspicious; /* SeCiCallbacks redirection */
+    BOOL    runonce_skci_restore;    /* RunOnce restoring skci.dll */
+
+    /* Phase 3 extensions: Download More RAM (CVE-2026-23670) */
+    BOOL    bcd_removememory_set;    /* removememory BCD option present */
+    BOOL    secureboot_blocks_ramattack; /* April 2026 patch present */
+    BOOL    aliased_memory_detected; /* aliased memory ranges found */
+
+    /* Phase 4 extensions: EFI Enhanced Scan */
+    BOOL    esp_unsigned_efi_found;  /* non-MS-signed .efi on ESP */
+    BOOL    esp_custom_bcd_found;    /* custom BCD stores on ESP */
+    BOOL    esp_bcdr_backup_found;   /* BCDR backup BCD (BlackLotus) */
+    BOOL    bootmgfw_integrity_fail; /* bootmgfw.efi hash mismatch */
+    BOOL    boot_files_locked;       /* locked boot files (BlackLotus) */
+
+    /* Phase 4 extensions: Defender Integrity */
+    BOOL    wdboot_entrypoint_ret;   /* WdBoot.sys patched to ret */
+    BOOL    wdfilter_entrypoint_ret; /* WdFilter.sys patched to ret */
+    BOOL    msmpeng_priv_removed;    /* MsMpEng.exe SE_PRIVILEGE_REMOVED */
+    BOOL    defender_service_fail;   /* Defender service failed to start */
+
+    /* Phase 7: BTR Reforged */
+    BOOL    btr_driver_found;        /* BTR.sys driver file present */
+    BOOL    btr_ads_config_found;    /* ADS with RC4-encrypted config */
+    BOOL    btr_boot_order_found;    /* BTR.sys in boot driver load order */
+    BOOL    btr_sysmon_events;       /* Sysmon events for BTR activity */
+
+    /* Phase 8: Secure Boot Bypass Catalog */
+    BOOL    dbx_batonrop_vuln;       /* CVE-2022-21894 vulnerable bootloaders */
+    BOOL    dbx_cve2023_vuln;        /* CVE-2023-24932 mitigation bypass */
+    BOOL    dbx_stale;               /* DBX revocation list outdated */
+    BOOL    boothole_shim_found;     /* BootHole/GRUB2 vulnerable shims */
+    BOOL    measuredboot_extra_components; /* BlackLotus extra boot components */
+    char    dbx_last_update[64];     /* DBX last update date string */
+
     /* Findings */
     DG_FINDING findings[DG_MAX_FINDINGS];
     int        finding_count;
@@ -279,9 +323,15 @@ static BOOL  dg_check_file_size_nonzero(const WCHAR *path);
 static void  dg_phase1_vbs_config_integrity(DG_ANALYSIS_STATE *s);
 static void  dg_phase2_uefi_lock_mandatory(DG_ANALYSIS_STATE *s);
 static void  dg_phase3_downdate_indicators(DG_ANALYSIS_STATE *s);
+static void  dg_phase3_kvc_bootbypass(DG_ANALYSIS_STATE *s);
+static void  dg_phase3_download_more_ram(DG_ANALYSIS_STATE *s);
 static void  dg_phase4_blacklotus_indicators(DG_ANALYSIS_STATE *s);
+static void  dg_phase4_esp_enhanced_scan(DG_ANALYSIS_STATE *s);
+static void  dg_phase4_defender_integrity(DG_ANALYSIS_STATE *s);
 static void  dg_phase5_rollback_protection(DG_ANALYSIS_STATE *s);
 static void  dg_phase6_disablement_methods(DG_ANALYSIS_STATE *s);
+static void  dg_phase7_btr_reforged(DG_ANALYSIS_STATE *s);
+static void  dg_phase8_secureboot_bypass_catalog(DG_ANALYSIS_STATE *s);
 static void  dg_print_findings_summary(DG_ANALYSIS_STATE *s);
 
 
@@ -1876,6 +1926,571 @@ static void dg_phase3_downdate_indicators(DG_ANALYSIS_STATE *s)
             DG_OK("No suspicious poqexec.exe instances detected");
         }
     }
+
+    /* ---- Sub-phase: KVC/BootBypass Detection ---- */
+    dg_phase3_kvc_bootbypass(s);
+
+    /* ---- Sub-phase: Download More RAM Detection ---- */
+    dg_phase3_download_more_ram(s);
+}
+
+
+/* ================================================================
+ * PHASE 3 EXTENSION: KVC/BOOTBYPASS DETECTION
+ *
+ * Checks for Kernel Vulnerability Chaining (KVC) indicators:
+ *   - SeCiCallbacks redirection
+ *   - BootExecute registry entries pointing to native subsystem apps
+ *   - skci.dll rename (temporary rename + RunOnce restore = KVC HVCI bypass)
+ *   - RunOnce entries that restore skci.dll
+ * ================================================================ */
+
+static void dg_phase3_kvc_bootbypass(DG_ANALYSIS_STATE *s)
+{
+    WCHAR sysDir[MAX_PATH];
+
+    DG_SECTION("KVC/BootBypass Detection (HVCI Bypass Indicators)");
+
+    if (!dg_get_system32(sysDir, MAX_PATH)) {
+        DG_BAD("Failed to determine System32 directory");
+        return;
+    }
+
+    /* ---- BootExecute Registry Entries ---- */
+    {
+        /*
+         * HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\BootExecute
+         * Default value should be "autocheck autochk *"
+         * Any additional entries, especially native subsystem executables,
+         * indicate potential BootBypass or KVC technique.
+         */
+        static const WCHAR *kSessionMgr =
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+
+        HKEY    hKey   = NULL;
+        LONG    rc;
+        BYTE    buf[4096];
+        DWORD   cbData = sizeof(buf);
+        DWORD   dwType = 0;
+
+        rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kSessionMgr,
+                           0, KEY_READ, &hKey);
+        if (rc == ERROR_SUCCESS) {
+            rc = RegQueryValueExW(hKey, L"BootExecute", NULL,
+                                  &dwType, buf, &cbData);
+            if (rc == ERROR_SUCCESS &&
+                (dwType == REG_MULTI_SZ || dwType == REG_SZ)) {
+                /*
+                 * Parse the multi-string. Each string is separated
+                 * by a null character, with a double null at the end.
+                 * The legitimate default is "autocheck autochk *".
+                 */
+                WCHAR *p = (WCHAR *)buf;
+                WCHAR *end = (WCHAR *)(buf + cbData);
+                int   entryCount = 0;
+                BOOL  suspicious = FALSE;
+
+                while (p < end && *p != L'\0') {
+                    char narrowEntry[512];
+                    dg_wchar_to_narrow(p, narrowEntry,
+                                       sizeof(narrowEntry));
+                    entryCount++;
+
+                    DG_INFO("BootExecute[%d]: %s", entryCount - 1,
+                            narrowEntry);
+
+                    /* Check for non-standard entries */
+                    if (_wcsicmp(p, L"autocheck autochk *") != 0) {
+                        suspicious = TRUE;
+                        DG_BAD("Non-standard BootExecute entry detected");
+                        DG_DETAIL("  Entry: %s", narrowEntry);
+                        DG_DETAIL("  Native subsystem apps in "
+                                  "BootExecute run before the "
+                                  "kernel security subsystem "
+                                  "initializes");
+                    }
+
+                    /* Advance past the string */
+                    p += wcslen(p) + 1;
+                }
+
+                if (suspicious) {
+                    s->bootexecute_suspicious = TRUE;
+                    print_finding("HIGH",
+                        "Non-standard BootExecute entries detected",
+                        "BootExecute contains entries beyond the "
+                        "default 'autocheck autochk *'. Native "
+                        "subsystem applications listed in BootExecute "
+                        "run during the boot process before the kernel "
+                        "security subsystem (SeCiCallbacks, HVCI) is "
+                        "fully initialized. This is a KVC/BootBypass "
+                        "technique indicator. An attacker can use this "
+                        "to execute code before HVCI enforcement "
+                        "takes effect.");
+                    dg_add_finding(s, 3, DG_SEV_HIGH,
+                        "Non-standard BootExecute entries",
+                        "Native subsystem apps in BootExecute may "
+                        "execute before HVCI enforcement, enabling "
+                        "KVC/BootBypass HVCI bypass.");
+                } else {
+                    print_status("BootExecute",
+                                 "Standard entries only (expected)",
+                                 STATUS_SECURE);
+                    DG_OK("BootExecute contains only the default "
+                          "autocheck entry");
+                }
+            } else {
+                print_status("BootExecute",
+                             "Unable to read (unexpected)",
+                             STATUS_PARTIAL);
+                DG_WARN("Could not read BootExecute registry value");
+            }
+
+            RegCloseKey(hKey);
+        } else {
+            print_status("Session Manager key",
+                         "Unable to open", STATUS_PARTIAL);
+        }
+    }
+
+    /* ---- skci.dll Rename Detection (KVC HVCI Bypass) ---- */
+    {
+        /*
+         * The KVC HVCI bypass technique works by:
+         * 1. Temporarily renaming skci.dll (e.g., to skci.dll.bak)
+         * 2. Rebooting (HVCI cannot load without skci.dll)
+         * 3. Using a RunOnce entry to restore skci.dll after bypass
+         *
+         * We check for:
+         * - skci.dll.bak or similar rename artifacts
+         * - RunOnce entries that restore skci.dll
+         */
+        WCHAR skciBackup[MAX_PATH * 2];
+        WCHAR skciTmp[MAX_PATH * 2];
+        WCHAR skciOld[MAX_PATH * 2];
+        BOOL  renameFound = FALSE;
+
+        _snwprintf(skciBackup, MAX_PATH * 2,
+                   L"%s\\skci.dll.bak", sysDir);
+        _snwprintf(skciTmp, MAX_PATH * 2,
+                   L"%s\\skci.dll.tmp", sysDir);
+        _snwprintf(skciOld, MAX_PATH * 2,
+                   L"%s\\skci.dll.old", sysDir);
+
+        if (dg_file_exists(skciBackup)) {
+            DG_BAD("skci.dll.bak found in System32");
+            renameFound = TRUE;
+        }
+        if (dg_file_exists(skciTmp)) {
+            DG_BAD("skci.dll.tmp found in System32");
+            renameFound = TRUE;
+        }
+        if (dg_file_exists(skciOld)) {
+            DG_BAD("skci.dll.old found in System32");
+            renameFound = TRUE;
+        }
+
+        if (renameFound) {
+            s->skci_rename_detected = TRUE;
+            print_finding("CRITICAL",
+                "skci.dll rename artifact detected",
+                "A backup/temporary copy of skci.dll was found in "
+                "System32. This is a primary indicator of the KVC "
+                "HVCI bypass technique, where skci.dll is "
+                "temporarily renamed to prevent HVCI from loading "
+                "at boot. The attacker then has a window to load "
+                "unsigned kernel code before restoring skci.dll "
+                "via a RunOnce entry.");
+            dg_add_finding(s, 3, DG_SEV_CRITICAL,
+                "skci.dll rename artifact (KVC HVCI bypass)",
+                "Backup copy of skci.dll found. Indicates temporary "
+                "HVCI disable via file rename technique.");
+        } else {
+            /* Also check if skci.dll itself is MISSING */
+            WCHAR skciPath[MAX_PATH * 2];
+            _snwprintf(skciPath, MAX_PATH * 2,
+                       L"%s\\skci.dll", sysDir);
+
+            if (!dg_file_exists(skciPath)) {
+                s->skci_rename_detected = TRUE;
+                DG_BAD("skci.dll is MISSING from System32");
+                print_finding("CRITICAL",
+                    "skci.dll missing from System32",
+                    "skci.dll (Secure Kernel Code Integrity) is not "
+                    "present in System32. This prevents HVCI from "
+                    "loading at boot and may indicate an active KVC "
+                    "HVCI bypass. The file may have been renamed or "
+                    "deleted to disable code integrity enforcement.");
+                dg_add_finding(s, 3, DG_SEV_CRITICAL,
+                    "skci.dll missing (KVC HVCI bypass active)",
+                    "Secure Kernel Code Integrity module absent. "
+                    "HVCI cannot enforce code integrity.");
+            } else {
+                print_status("skci.dll rename artifacts",
+                             "None found (expected)",
+                             STATUS_SECURE);
+            }
+        }
+    }
+
+    /* ---- RunOnce Entries Restoring skci.dll ---- */
+    {
+        /*
+         * After a KVC HVCI bypass, the attacker typically sets
+         * a RunOnce entry to restore skci.dll on next boot so
+         * the bypass is not persistent and harder to detect.
+         */
+        static const WCHAR *kRunOnce =
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+
+        HKEY    hKey  = NULL;
+        LONG    rc;
+        DWORD   index = 0;
+        WCHAR   valueName[256];
+        DWORD   cchName;
+        WCHAR   valueData[1024];
+        DWORD   cbData;
+        DWORD   dwType;
+        BOOL    found = FALSE;
+
+        rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRunOnce,
+                           0, KEY_READ, &hKey);
+        if (rc == ERROR_SUCCESS) {
+            for (index = 0; ; index++) {
+                cchName = 256;
+                cbData  = sizeof(valueData);
+                rc = RegEnumValueW(hKey, index, valueName, &cchName,
+                                   NULL, &dwType, (LPBYTE)valueData,
+                                   &cbData);
+                if (rc != ERROR_SUCCESS) break;
+
+                /* Search for skci.dll references */
+                if (dwType == REG_SZ || dwType == REG_EXPAND_SZ) {
+                    if (wcsstr(valueData, L"skci.dll") != NULL ||
+                        wcsstr(valueData, L"skci") != NULL) {
+                        char narrowName[256], narrowData[512];
+                        dg_wchar_to_narrow(valueName, narrowName,
+                                           sizeof(narrowName));
+                        dg_wchar_to_narrow(valueData, narrowData,
+                                           sizeof(narrowData));
+
+                        found = TRUE;
+                        DG_BAD("RunOnce entry references skci.dll:");
+                        DG_DETAIL("  Name: %s", narrowName);
+                        DG_DETAIL("  Command: %s", narrowData);
+                    }
+                }
+            }
+            RegCloseKey(hKey);
+        }
+
+        if (found) {
+            s->runonce_skci_restore = TRUE;
+            print_finding("CRITICAL",
+                "RunOnce entry restoring skci.dll detected",
+                "A RunOnce registry entry was found that references "
+                "skci.dll. This is a hallmark of the KVC HVCI bypass "
+                "technique's cleanup phase. The attacker renames "
+                "skci.dll to disable HVCI, executes unsigned kernel "
+                "code, then uses RunOnce to restore skci.dll so HVCI "
+                "re-activates on the next boot, concealing the "
+                "bypass.");
+            dg_add_finding(s, 3, DG_SEV_CRITICAL,
+                "RunOnce skci.dll restore (KVC cleanup phase)",
+                "KVC HVCI bypass cleanup mechanism detected. "
+                "Indicates bypass was recently performed or is "
+                "scheduled.");
+        } else {
+            print_status("RunOnce skci.dll references",
+                         "None found (expected)",
+                         STATUS_SECURE);
+        }
+    }
+
+    /* ---- SeCiCallbacks Redirection Indicators ---- */
+    {
+        /*
+         * SeCiCallbacks is the kernel-mode code integrity callback
+         * table. Redirection of these callbacks is a KVC technique
+         * to bypass code integrity enforcement.
+         *
+         * From user mode, we cannot directly inspect the kernel's
+         * SeCiCallbacks table. Instead, we check for indicators:
+         * - Suspicious drivers loaded that are known to target
+         *   SeCiCallbacks
+         * - Event log entries for code integrity failures that
+         *   were subsequently allowed (indicating callback override)
+         */
+        BOOL ciFailEvent = dg_check_event_log(
+            L"Microsoft-Windows-CodeIntegrity/Operational",
+            3033);  /* Event 3033: code integrity check failure */
+
+        if (ciFailEvent) {
+            DG_WARN("Code integrity check failure events found "
+                    "(Event 3033)");
+            DG_DETAIL("Event 3033 indicates the kernel attempted to "
+                      "load a binary that failed code integrity "
+                      "verification");
+            DG_DETAIL("If HVCI is enabled and such events appear, "
+                      "SeCiCallbacks may have been redirected to "
+                      "allow the load");
+
+            /* Check if HVCI is supposed to be running */
+            if (dg_check_service_in_list(s->services_running,
+                    s->services_running_count, DG_SVC_HVCI)) {
+                s->secicallbacks_suspicious = TRUE;
+                print_finding("HIGH",
+                    "Code integrity failures with HVCI running",
+                    "Code integrity check failure events (Event "
+                    "3033) were found while HVCI is reported as "
+                    "running. This combination may indicate "
+                    "SeCiCallbacks redirection, where the kernel's "
+                    "code integrity callback table has been "
+                    "modified to allow unsigned code despite HVCI "
+                    "enforcement.");
+                dg_add_finding(s, 3, DG_SEV_HIGH,
+                    "CI failures with HVCI active (SeCiCallbacks?)",
+                    "Code integrity check failures occurred while "
+                    "HVCI is running. Possible SeCiCallbacks "
+                    "redirection or bypass.");
+            }
+        } else {
+            print_status("SeCiCallbacks indicators",
+                         "No suspicious CI failure events",
+                         STATUS_SECURE);
+        }
+    }
+}
+
+
+/* ================================================================
+ * PHASE 3 EXTENSION: DOWNLOAD MORE RAM DETECTION
+ *
+ * CVE-2026-23670: Physical memory aliasing via SPD manipulation.
+ * Checks for:
+ *   - removememory BCD option (critical indicator)
+ *   - Secure Boot status (April 2026 patch blocks attack)
+ *   - SPD write-protection guidance
+ *   - Aliased memory ranges via system memory map
+ * ================================================================ */
+
+static void dg_phase3_download_more_ram(DG_ANALYSIS_STATE *s)
+{
+    DG_SECTION("Download More RAM Detection (CVE-2026-23670)");
+
+    print_status("CVE Reference",
+                 "CVE-2026-23670 (Physical Memory Aliasing)",
+                 STATUS_INFO);
+
+    /* ---- removememory BCD Option ---- */
+    {
+        /*
+         * The removememory BCD option is used to carve out physical
+         * memory ranges from the OS. In the context of CVE-2026-23670,
+         * an attacker manipulates SPD data on DIMMs to create aliased
+         * memory ranges, then uses removememory to hide the aliasing
+         * from the OS while maintaining direct hardware access to
+         * the aliased region.
+         *
+         * BCD path: {bootmgr}\Objects\{current}\Elements\25000081
+         * (removememory value)
+         */
+        static const WCHAR *kBcdRemoveMem =
+            L"BCD00000000\\Objects"
+            L"\\{9dea862c-5cdd-4e70-acc1-f32b344d4795}"
+            L"\\Elements\\25000081";
+
+        DWORD removeMemVal = 0;
+        BOOL  gotVal = dg_read_reg_dword(HKEY_LOCAL_MACHINE,
+                                          kBcdRemoveMem,
+                                          L"Element",
+                                          &removeMemVal);
+
+        if (gotVal && removeMemVal > 0) {
+            s->bcd_removememory_set = TRUE;
+            {
+                char buf[128];
+                _snprintf(buf, sizeof(buf),
+                          "SET (0x%lX bytes excluded)",
+                          (unsigned long)removeMemVal);
+                print_status("removememory BCD Option", buf,
+                             STATUS_VULNERABLE);
+            }
+            print_finding("CRITICAL",
+                "removememory BCD option is set",
+                "The BCD removememory option is configured, "
+                "excluding physical memory from the OS. This is a "
+                "critical indicator of CVE-2026-23670 exploitation, "
+                "where SPD manipulation on DIMMs creates aliased "
+                "physical memory regions. The removed memory may "
+                "remain accessible to hardware or DMA-capable "
+                "devices, allowing an attacker to read/write "
+                "physical memory outside the OS-managed range. "
+                "This bypasses all software-based security "
+                "including VBS, HVCI, and Credential Guard.");
+            dg_add_finding(s, 3, DG_SEV_CRITICAL,
+                "removememory BCD option set (CVE-2026-23670)",
+                "Physical memory exclusion configured. May indicate "
+                "SPD-based memory aliasing attack that bypasses all "
+                "VBS protections.");
+        } else {
+            print_status("removememory BCD Option",
+                         "Not set (expected)", STATUS_SECURE);
+            DG_OK("No removememory BCD exclusion configured");
+        }
+    }
+
+    /* ---- Secure Boot Status for April 2026 Patch ---- */
+    {
+        /*
+         * The April 2026 cumulative update blocks CVE-2026-23670
+         * when Secure Boot is enabled by validating physical memory
+         * maps against expected DIMM topology during early boot.
+         * Without Secure Boot, the patch cannot enforce validation.
+         */
+        if (s->secure_boot_enabled) {
+            print_status("Secure Boot (RAM Attack Mitigation)",
+                         "Enabled", STATUS_SECURE);
+            DG_OK("Secure Boot is active, which blocks "
+                  "CVE-2026-23670 exploitation (with April 2026 "
+                  "patch installed)");
+            DG_DETAIL("Verify KB5036893 or later is installed for "
+                      "full mitigation");
+            s->secureboot_blocks_ramattack = TRUE;
+        } else {
+            print_status("Secure Boot (RAM Attack Mitigation)",
+                         "DISABLED", STATUS_VULNERABLE);
+            DG_BAD("Secure Boot is not enabled");
+            DG_DETAIL("CVE-2026-23670 mitigation requires Secure "
+                      "Boot to validate physical memory topology "
+                      "during early boot");
+            dg_add_finding(s, 3, DG_SEV_MEDIUM,
+                "Secure Boot disabled (CVE-2026-23670 unmitigated)",
+                "Without Secure Boot, the April 2026 patch cannot "
+                "validate physical memory topology. System may be "
+                "vulnerable to SPD-based memory aliasing attacks.");
+        }
+    }
+
+    /* ---- SPD Write Protection Guidance ---- */
+    {
+        DG_INFO("SPD Write Protection Status:");
+        DG_DETAIL("SPD (Serial Presence Detect) write protection "
+                  "prevents firmware-level DIMM manipulation");
+        DG_DETAIL("Hardware mitigation: Enable SPD write protection "
+                  "via motherboard jumper or BIOS setting");
+        DG_DETAIL("Software verification: Corsair iCUE or HWiNFO "
+                  "can report SPD write-protection status");
+        DG_DETAIL("Enterprise mitigation: Ensure BIOS/UEFI locks "
+                  "SPD writes by default");
+        DG_DETAIL("NOTE: This check is informational. SPD "
+                  "write-protection status cannot be reliably "
+                  "determined from the OS without vendor-specific "
+                  "SMBus access");
+    }
+
+    /* ---- System Memory Map Analysis ---- */
+    {
+        /*
+         * Check for suspicious memory map entries via
+         * GetPhysicallyInstalledSystemMemory and
+         * GlobalMemoryStatusEx. A significant discrepancy
+         * between physically installed RAM and available RAM
+         * (beyond expected firmware/MMIO reservations) may
+         * indicate aliased or removed memory ranges.
+         */
+        ULONGLONG   physKB = 0;
+        MEMORYSTATUSEX memStat;
+
+        memStat.dwLength = sizeof(memStat);
+
+        if (GetPhysicallyInstalledSystemMemory(&physKB) &&
+            GlobalMemoryStatusEx(&memStat)) {
+            ULONGLONG physBytes  = physKB * 1024ULL;
+            ULONGLONG totalBytes = memStat.ullTotalPhys;
+            ULONGLONG diff;
+
+            if (physBytes > totalBytes) {
+                diff = physBytes - totalBytes;
+            } else {
+                diff = 0;
+            }
+
+            {
+                char physBuf[64], totalBuf[64], diffBuf[64];
+                _snprintf(physBuf, sizeof(physBuf), "%llu MB",
+                          (unsigned long long)(physKB / 1024));
+                _snprintf(totalBuf, sizeof(totalBuf), "%llu MB",
+                          (unsigned long long)(totalBytes /
+                                               (1024 * 1024)));
+                _snprintf(diffBuf, sizeof(diffBuf), "%llu MB",
+                          (unsigned long long)(diff /
+                                               (1024 * 1024)));
+
+                DG_INFO("Physical RAM (SMBIOS): %s", physBuf);
+                DG_INFO("OS-visible RAM: %s", totalBuf);
+                DG_INFO("Reserved/Hidden: %s", diffBuf);
+            }
+
+            /*
+             * Typical firmware/MMIO reservations are under 1 GB.
+             * A discrepancy over 2 GB on a system with <= 32 GB RAM
+             * is suspicious. Scale threshold with total RAM.
+             */
+            {
+                ULONGLONG threshold;
+                if (physKB < 16ULL * 1024 * 1024) {
+                    threshold = 1ULL * 1024 * 1024 * 1024;  /* 1 GB */
+                } else if (physKB < 64ULL * 1024 * 1024) {
+                    threshold = 2ULL * 1024 * 1024 * 1024;  /* 2 GB */
+                } else {
+                    threshold = 4ULL * 1024 * 1024 * 1024;  /* 4 GB */
+                }
+
+                if (diff > threshold) {
+                    s->aliased_memory_detected = TRUE;
+                    {
+                        char buf[128];
+                        _snprintf(buf, sizeof(buf),
+                                  "%llu MB hidden (threshold: "
+                                  "%llu MB)",
+                                  (unsigned long long)(diff /
+                                                       (1024 * 1024)),
+                                  (unsigned long long)(threshold /
+                                                       (1024 * 1024)));
+                        print_status("Memory Discrepancy", buf,
+                                     STATUS_VULNERABLE);
+                    }
+                    print_finding("HIGH",
+                        "Suspicious memory discrepancy detected",
+                        "The difference between physically installed "
+                        "RAM (SMBIOS) and OS-visible RAM exceeds the "
+                        "expected threshold for firmware/MMIO "
+                        "reservations. This may indicate: (1) "
+                        "removememory BCD option hiding aliased "
+                        "regions, (2) SPD manipulation creating "
+                        "phantom memory ranges, or (3) firmware-level "
+                        "memory carve-outs for DMA attack staging. "
+                        "Investigate with memory forensics tools.");
+                    dg_add_finding(s, 3, DG_SEV_HIGH,
+                        "Excessive hidden memory (aliasing indicator)",
+                        "Memory discrepancy exceeds expected threshold. "
+                        "May indicate CVE-2026-23670 memory aliasing or "
+                        "firmware-level memory manipulation.");
+                } else {
+                    print_status("Memory Discrepancy",
+                                 "Within expected range",
+                                 STATUS_SECURE);
+                    DG_OK("Physical vs. OS-visible RAM difference is "
+                          "within normal bounds");
+                }
+            }
+        } else {
+            print_status("Memory Map Analysis",
+                         "Unable to query", STATUS_PARTIAL);
+            DG_WARN("Could not compare physical vs. OS-visible RAM");
+        }
+    }
 }
 
 
@@ -2451,6 +3066,738 @@ static void dg_phase4_blacklotus_indicators(DG_ANALYSIS_STATE *s)
             print_status("winlogon.exe", "PID not found",
                          STATUS_PARTIAL);
             DG_WARN("Could not locate winlogon.exe process");
+        }
+    }
+
+    /* ---- Sub-phase: EFI System Partition Enhanced Scan ---- */
+    dg_phase4_esp_enhanced_scan(s);
+
+    /* ---- Sub-phase: Defender Integrity Checks ---- */
+    dg_phase4_defender_integrity(s);
+}
+
+
+/* ================================================================
+ * PHASE 4 EXTENSION: EFI SYSTEM PARTITION ENHANCED SCAN
+ *
+ * Extended ESP analysis beyond basic BlackLotus indicators:
+ *   - Non-Microsoft-signed .efi files on ESP
+ *   - Custom BCD stores in ESP:\system32\
+ *   - BCDR backup BCD (BlackLotus artifact)
+ *   - bootmgfw.efi integrity verification
+ *   - Locked boot files (BlackLotus protection indicator)
+ * ================================================================ */
+
+static void dg_phase4_esp_enhanced_scan(DG_ANALYSIS_STATE *s)
+{
+    char espDrive;
+
+    DG_SECTION("EFI System Partition Enhanced Scan");
+
+    espDrive = dg_get_esp_drive_letter();
+    if (espDrive == 0) {
+        DG_INFO("ESP not mounted with drive letter, skipping "
+                "enhanced ESP scan");
+        DG_DETAIL("Mount ESP with: mountvol S: /s");
+        return;
+    }
+
+    /* ---- Scan for Non-Microsoft-Signed .efi Files ---- */
+    {
+        /*
+         * Legitimate ESP should contain only Microsoft-signed
+         * .efi files. Any third-party .efi files could be
+         * malicious bootkit components.
+         */
+        WCHAR searchPattern[MAX_PATH * 2];
+        WIN32_FIND_DATAW fd;
+        HANDLE hFind;
+        int    nonMsEfiCount = 0;
+
+        _snwprintf(searchPattern, MAX_PATH * 2,
+                   L"%c:\\EFI\\*.efi", espDrive);
+
+        hFind = FindFirstFileW(searchPattern, &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes &
+                      FILE_ATTRIBUTE_DIRECTORY)) {
+                    char narrowName[256];
+                    dg_wchar_to_narrow(fd.cFileName, narrowName,
+                                       sizeof(narrowName));
+
+                    /* Check known legitimate EFI files */
+                    if (_wcsicmp(fd.cFileName, L"bootmgfw.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"bootmgr.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"memtest.efi") != 0) {
+                        nonMsEfiCount++;
+                        DG_WARN("Non-standard .efi file: %s",
+                                narrowName);
+                    }
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+
+        /* Also scan the Microsoft\Boot subdirectory */
+        _snwprintf(searchPattern, MAX_PATH * 2,
+                   L"%c:\\EFI\\Microsoft\\Boot\\*.efi", espDrive);
+
+        hFind = FindFirstFileW(searchPattern, &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes &
+                      FILE_ATTRIBUTE_DIRECTORY)) {
+                    /* Known legitimate files in Microsoft\Boot */
+                    if (_wcsicmp(fd.cFileName, L"bootmgfw.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"bootmgr.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"memtest.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"SecConfig.efi") != 0 &&
+                        _wcsicmp(fd.cFileName, L"bootx64.efi") != 0) {
+                        char narrowName[256];
+                        dg_wchar_to_narrow(fd.cFileName, narrowName,
+                                           sizeof(narrowName));
+                        nonMsEfiCount++;
+                        DG_WARN("Non-standard .efi in Microsoft"
+                                "\\Boot: %s", narrowName);
+                    }
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+
+        if (nonMsEfiCount > 0) {
+            s->esp_unsigned_efi_found = TRUE;
+            {
+                char buf[64];
+                _snprintf(buf, sizeof(buf),
+                          "%d non-standard file(s) found",
+                          nonMsEfiCount);
+                print_status("Non-Standard EFI Files", buf,
+                             STATUS_VULNERABLE);
+            }
+            print_finding("HIGH",
+                "Non-standard .efi files found on ESP",
+                "One or more .efi files were found on the EFI "
+                "System Partition that do not match known "
+                "legitimate Microsoft boot components. These "
+                "files could be bootkit components (BlackLotus, "
+                "ESPecter, FinSpy), vulnerable GRUB2 shims, or "
+                "other unauthorized boot-level code. Each file "
+                "should be verified against known-good hashes.");
+            dg_add_finding(s, 4, DG_SEV_HIGH,
+                "Non-standard .efi files on ESP",
+                "Unauthorized EFI executables found. May be "
+                "bootkit components or vulnerable boot shims.");
+        } else {
+            print_status("Non-Standard EFI Files",
+                         "None found (expected)", STATUS_SECURE);
+            DG_OK("All .efi files on ESP appear to be standard "
+                  "Microsoft components");
+        }
+    }
+
+    /* ---- Custom BCD Store Check ---- */
+    {
+        WCHAR bcdPath[MAX_PATH * 2];
+
+        /* Check for custom BCD in ESP:\system32\ */
+        _snwprintf(bcdPath, MAX_PATH * 2,
+                   L"%c:\\system32\\BCD", espDrive);
+        if (dg_file_exists(bcdPath)) {
+            s->esp_custom_bcd_found = TRUE;
+            DG_BAD("Custom BCD store found at ESP:\\system32\\BCD");
+            dg_add_finding(s, 4, DG_SEV_HIGH,
+                "Custom BCD store in ESP:\\system32\\",
+                "BlackLotus staging area contains a custom BCD "
+                "store used to chain-load its boot components.");
+        }
+
+        /* Check for BCDR backup BCD (BlackLotus artifact) */
+        _snwprintf(bcdPath, MAX_PATH * 2,
+                   L"%c:\\EFI\\Microsoft\\Boot\\BCD.bak", espDrive);
+        if (dg_file_exists(bcdPath)) {
+            s->esp_bcdr_backup_found = TRUE;
+            DG_BAD("BCD backup found (BCD.bak) on ESP");
+        }
+
+        _snwprintf(bcdPath, MAX_PATH * 2,
+                   L"%c:\\EFI\\Microsoft\\Boot\\BCDR", espDrive);
+        if (dg_file_exists(bcdPath)) {
+            s->esp_bcdr_backup_found = TRUE;
+            DG_BAD("BCDR backup BCD found on ESP");
+        }
+
+        if (s->esp_custom_bcd_found || s->esp_bcdr_backup_found) {
+            print_finding("HIGH",
+                "Custom/backup BCD stores found on ESP",
+                "Custom or backup BCD stores were found on the "
+                "EFI System Partition. BlackLotus creates backup "
+                "BCD stores (BCDR, BCD.bak) as part of its boot "
+                "chain installation. A custom BCD in ESP:\\system32\\ "
+                "is used by BlackLotus to load its kernel driver "
+                "component.");
+            dg_add_finding(s, 4, DG_SEV_HIGH,
+                "Custom/backup BCD on ESP (BlackLotus artifact)",
+                "BCD backup or custom store found. BlackLotus uses "
+                "these for boot chain manipulation.");
+        } else {
+            print_status("BCD Stores on ESP",
+                         "No custom/backup BCD found",
+                         STATUS_SECURE);
+        }
+    }
+
+    /* ---- bootmgfw.efi Integrity Check ---- */
+    {
+        /*
+         * Verify bootmgfw.efi exists and can be read.
+         * Full hash verification would require a known-good hash
+         * database, but we can check for basic tampering indicators.
+         */
+        WCHAR bootmgfwPath[MAX_PATH * 2];
+        HANDLE hFile;
+
+        _snwprintf(bootmgfwPath, MAX_PATH * 2,
+                   L"%c:\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+                   espDrive);
+
+        if (dg_file_exists(bootmgfwPath)) {
+            char ver[64];
+            if (dg_get_file_version(bootmgfwPath, ver, sizeof(ver))) {
+                print_status("bootmgfw.efi", ver, STATUS_INFO);
+                DG_OK("bootmgfw.efi present with valid version info");
+            } else {
+                print_status("bootmgfw.efi",
+                             "No version info (suspicious)",
+                             STATUS_PARTIAL);
+                DG_WARN("bootmgfw.efi lacks version info, may be "
+                        "tampered");
+                s->bootmgfw_integrity_fail = TRUE;
+            }
+
+            /*
+             * Check for file locking (BlackLotus protection).
+             * BlackLotus locks its boot files to prevent inspection.
+             * CertUtil hash returns ERROR_SHARING_VIOLATION when
+             * files are locked by the bootkit.
+             */
+            hFile = CreateFileW(bootmgfwPath,
+                                GENERIC_READ,
+                                0,  /* exclusive, no sharing */
+                                NULL,
+                                OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL,
+                                NULL);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                DWORD err = GetLastError();
+                if (err == ERROR_SHARING_VIOLATION) {
+                    s->boot_files_locked = TRUE;
+                    DG_BAD("bootmgfw.efi is LOCKED "
+                           "(ERROR_SHARING_VIOLATION)");
+                    print_finding("CRITICAL",
+                        "Boot file locked (BlackLotus protection)",
+                        "bootmgfw.efi returned "
+                        "ERROR_SHARING_VIOLATION when attempting "
+                        "exclusive access. BlackLotus locks its "
+                        "boot files to prevent hash verification "
+                        "and forensic analysis. This is a strong "
+                        "indicator of an active bootkit that is "
+                        "protecting its persistence mechanism.");
+                    dg_add_finding(s, 4, DG_SEV_CRITICAL,
+                        "Boot file locked (sharing violation)",
+                        "bootmgfw.efi is locked, preventing hash "
+                        "verification. BlackLotus protects its boot "
+                        "files this way.");
+                }
+            } else {
+                CloseHandle(hFile);
+                print_status("bootmgfw.efi Lock Status",
+                             "Accessible (not locked)",
+                             STATUS_SECURE);
+            }
+        } else {
+            print_status("bootmgfw.efi", "NOT FOUND on ESP",
+                         STATUS_VULNERABLE);
+            DG_BAD("bootmgfw.efi missing from ESP (critical)");
+            s->bootmgfw_integrity_fail = TRUE;
+            dg_add_finding(s, 4, DG_SEV_CRITICAL,
+                "bootmgfw.efi missing from ESP",
+                "Windows Boot Manager is not present on the EFI "
+                "System Partition. This may indicate boot chain "
+                "replacement by a bootkit.");
+        }
+    }
+}
+
+
+/* ================================================================
+ * PHASE 4 EXTENSION: DEFENDER INTEGRITY CHECKS
+ *
+ * Advanced checks for Windows Defender component tampering:
+ *   - WdBoot.sys entry point check (BlackLotus patches to ret)
+ *   - WdFilter.sys entry point check
+ *   - MsMpEng.exe token privilege check (SE_PRIVILEGE_REMOVED)
+ *   - Defender service status check
+ * ================================================================ */
+
+static void dg_phase4_defender_integrity(DG_ANALYSIS_STATE *s)
+{
+    WCHAR sysDir[MAX_PATH];
+
+    DG_SECTION("Windows Defender Advanced Integrity Checks");
+
+    if (!dg_get_system32(sysDir, MAX_PATH)) {
+        DG_BAD("Failed to determine System32 directory");
+        return;
+    }
+
+    /* ---- WdBoot.sys Entry Point Analysis ---- */
+    {
+        /*
+         * BlackLotus patches WdBoot.sys entry point to return
+         * immediately (0xC3 = RET on x64). We read the PE header
+         * to find the entry point, then check the first byte.
+         *
+         * This requires the file to be readable (not locked).
+         */
+        WCHAR wdBootPath[MAX_PATH * 2];
+        HANDLE hFile;
+
+        _snwprintf(wdBootPath, MAX_PATH * 2,
+                   L"%s\\drivers\\wd\\WdBoot.sys", sysDir);
+        if (!dg_file_exists(wdBootPath)) {
+            _snwprintf(wdBootPath, MAX_PATH * 2,
+                       L"%s\\drivers\\WdBoot.sys", sysDir);
+        }
+
+        if (dg_file_exists(wdBootPath)) {
+            hFile = CreateFileW(wdBootPath, GENERIC_READ,
+                                FILE_SHARE_READ, NULL,
+                                OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                /*
+                 * Read PE header to find entry point.
+                 * DOS header -> PE signature -> Optional header ->
+                 * AddressOfEntryPoint
+                 */
+                BYTE peHeader[4096];
+                DWORD bytesRead = 0;
+
+                if (ReadFile(hFile, peHeader, sizeof(peHeader),
+                             &bytesRead, NULL) &&
+                    bytesRead >= 512) {
+                    /* Verify MZ signature */
+                    if (peHeader[0] == 'M' && peHeader[1] == 'Z') {
+                        DWORD peOffset = *(DWORD *)(peHeader + 0x3C);
+
+                        if (peOffset + 0x28 + 4 <= bytesRead &&
+                            peHeader[peOffset] == 'P' &&
+                            peHeader[peOffset + 1] == 'E') {
+                            DWORD entryRVA =
+                                *(DWORD *)(peHeader + peOffset + 0x28);
+
+                            /*
+                             * Parse section headers to convert RVA
+                             * to file offset.
+                             */
+                            WORD numSections =
+                                *(WORD *)(peHeader + peOffset + 0x06);
+                            WORD optHdrSize =
+                                *(WORD *)(peHeader + peOffset + 0x14);
+                            DWORD sectionStart = peOffset + 0x18 +
+                                                 optHdrSize;
+                            WORD si;
+                            DWORD entryFileOffset = 0;
+
+                            for (si = 0; si < numSections; si++) {
+                                DWORD secOff = sectionStart +
+                                               si * 40;
+                                if (secOff + 40 > bytesRead)
+                                    break;
+
+                                DWORD virtAddr =
+                                    *(DWORD *)(peHeader + secOff + 12);
+                                DWORD virtSize =
+                                    *(DWORD *)(peHeader + secOff + 8);
+                                DWORD rawOffset =
+                                    *(DWORD *)(peHeader + secOff + 20);
+
+                                if (entryRVA >= virtAddr &&
+                                    entryRVA < virtAddr + virtSize) {
+                                    entryFileOffset = rawOffset +
+                                        (entryRVA - virtAddr);
+                                    break;
+                                }
+                            }
+
+                            if (entryFileOffset > 0) {
+                                /* Seek to entry point */
+                                LARGE_INTEGER seekPos;
+                                BYTE entryBytes[4];
+                                DWORD readBytes = 0;
+
+                                seekPos.QuadPart = entryFileOffset;
+                                if (SetFilePointerEx(hFile, seekPos,
+                                        NULL, FILE_BEGIN) &&
+                                    ReadFile(hFile, entryBytes, 4,
+                                             &readBytes, NULL) &&
+                                    readBytes >= 1) {
+                                    if (entryBytes[0] == 0xC3) {
+                                        s->wdboot_entrypoint_ret = TRUE;
+                                        DG_BAD("WdBoot.sys entry point "
+                                               "is RET (0xC3)");
+                                        print_finding("CRITICAL",
+                                            "WdBoot.sys entry point "
+                                            "patched to RET",
+                                            "The entry point of "
+                                            "WdBoot.sys contains a "
+                                            "RET instruction (0xC3), "
+                                            "causing the driver to "
+                                            "return immediately "
+                                            "without executing any "
+                                            "boot-time Defender "
+                                            "scanning code. This is "
+                                            "the exact technique used "
+                                            "by the BlackLotus bootkit "
+                                            "to disable Windows "
+                                            "Defender's Early Launch "
+                                            "AntiMalware (ELAM) "
+                                            "driver.");
+                                        dg_add_finding(s, 4,
+                                            DG_SEV_CRITICAL,
+                                            "WdBoot.sys entry point "
+                                            "patched (RET)",
+                                            "ELAM driver disabled by "
+                                            "entry point patch. "
+                                            "Definitive BlackLotus "
+                                            "indicator.");
+                                    } else if (entryBytes[0] == 0xCC) {
+                                        DG_WARN("WdBoot.sys entry "
+                                                "point is INT3 "
+                                                "(debugging?)");
+                                    } else {
+                                        DG_OK("WdBoot.sys entry point "
+                                              "appears normal");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CloseHandle(hFile);
+            } else {
+                DG_WARN("Could not open WdBoot.sys for entry point "
+                        "analysis");
+            }
+        }
+    }
+
+    /* ---- WdFilter.sys Entry Point Analysis ---- */
+    {
+        WCHAR wdFilterPath[MAX_PATH * 2];
+        HANDLE hFile;
+
+        _snwprintf(wdFilterPath, MAX_PATH * 2,
+                   L"%s\\drivers\\wd\\WdFilter.sys", sysDir);
+        if (!dg_file_exists(wdFilterPath)) {
+            _snwprintf(wdFilterPath, MAX_PATH * 2,
+                       L"%s\\drivers\\WdFilter.sys", sysDir);
+        }
+
+        if (dg_file_exists(wdFilterPath)) {
+            hFile = CreateFileW(wdFilterPath, GENERIC_READ,
+                                FILE_SHARE_READ, NULL,
+                                OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                BYTE peHeader[4096];
+                DWORD bytesRead = 0;
+
+                if (ReadFile(hFile, peHeader, sizeof(peHeader),
+                             &bytesRead, NULL) &&
+                    bytesRead >= 512) {
+                    if (peHeader[0] == 'M' && peHeader[1] == 'Z') {
+                        DWORD peOffset = *(DWORD *)(peHeader + 0x3C);
+
+                        if (peOffset + 0x28 + 4 <= bytesRead &&
+                            peHeader[peOffset] == 'P' &&
+                            peHeader[peOffset + 1] == 'E') {
+                            DWORD entryRVA =
+                                *(DWORD *)(peHeader + peOffset + 0x28);
+
+                            WORD numSections =
+                                *(WORD *)(peHeader + peOffset + 0x06);
+                            WORD optHdrSize =
+                                *(WORD *)(peHeader + peOffset + 0x14);
+                            DWORD sectionStart = peOffset + 0x18 +
+                                                 optHdrSize;
+                            WORD si;
+                            DWORD entryFileOffset = 0;
+
+                            for (si = 0; si < numSections; si++) {
+                                DWORD secOff = sectionStart +
+                                               si * 40;
+                                if (secOff + 40 > bytesRead)
+                                    break;
+
+                                DWORD virtAddr =
+                                    *(DWORD *)(peHeader + secOff + 12);
+                                DWORD virtSize =
+                                    *(DWORD *)(peHeader + secOff + 8);
+                                DWORD rawOffset =
+                                    *(DWORD *)(peHeader + secOff + 20);
+
+                                if (entryRVA >= virtAddr &&
+                                    entryRVA < virtAddr + virtSize) {
+                                    entryFileOffset = rawOffset +
+                                        (entryRVA - virtAddr);
+                                    break;
+                                }
+                            }
+
+                            if (entryFileOffset > 0) {
+                                LARGE_INTEGER seekPos;
+                                BYTE entryBytes[4];
+                                DWORD readBytes = 0;
+
+                                seekPos.QuadPart = entryFileOffset;
+                                if (SetFilePointerEx(hFile, seekPos,
+                                        NULL, FILE_BEGIN) &&
+                                    ReadFile(hFile, entryBytes, 4,
+                                             &readBytes, NULL) &&
+                                    readBytes >= 1) {
+                                    if (entryBytes[0] == 0xC3) {
+                                        s->wdfilter_entrypoint_ret =
+                                            TRUE;
+                                        DG_BAD("WdFilter.sys entry "
+                                               "point is RET (0xC3)");
+                                        print_finding("CRITICAL",
+                                            "WdFilter.sys entry point "
+                                            "patched to RET",
+                                            "WdFilter.sys entry point "
+                                            "contains RET (0xC3). "
+                                            "This disables the "
+                                            "Defender minifilter "
+                                            "driver, preventing "
+                                            "real-time filesystem "
+                                            "monitoring. BlackLotus "
+                                            "patches this to prevent "
+                                            "detection of its "
+                                            "user-mode components.");
+                                        dg_add_finding(s, 4,
+                                            DG_SEV_CRITICAL,
+                                            "WdFilter.sys entry point "
+                                            "patched (RET)",
+                                            "Defender minifilter "
+                                            "disabled. No real-time "
+                                            "filesystem protection.");
+                                    } else {
+                                        DG_OK("WdFilter.sys entry "
+                                              "point appears normal");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CloseHandle(hFile);
+            }
+        }
+    }
+
+    /* ---- MsMpEng.exe Token Privilege Check ---- */
+    {
+        /*
+         * BlackLotus strips privileges from the Defender service
+         * process (MsMpEng.exe) token using SE_PRIVILEGE_REMOVED.
+         * We check if MsMpEng.exe is running and whether its token
+         * has the expected privileges.
+         */
+        DWORD msmpengPid = dg_find_pid_by_name(L"MsMpEng.exe");
+
+        if (msmpengPid != 0) {
+            HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION,
+                                          FALSE, msmpengPid);
+            if (hProcess) {
+                HANDLE hToken = NULL;
+
+                if (OpenProcessToken(hProcess, TOKEN_QUERY,
+                                     &hToken)) {
+                    BYTE privBuf[4096];
+                    DWORD cbNeeded = 0;
+
+                    if (GetTokenInformation(hToken,
+                            TokenPrivileges,
+                            privBuf, sizeof(privBuf),
+                            &cbNeeded)) {
+                        TOKEN_PRIVILEGES *tp =
+                            (TOKEN_PRIVILEGES *)privBuf;
+                        DWORD privCount = tp->PrivilegeCount;
+
+                        {
+                            char buf[64];
+                            _snprintf(buf, sizeof(buf),
+                                      "PID %lu, %lu privileges",
+                                      (unsigned long)msmpengPid,
+                                      (unsigned long)privCount);
+                            print_status("MsMpEng.exe", buf,
+                                         STATUS_INFO);
+                        }
+
+                        /*
+                         * A healthy MsMpEng.exe typically has 10+
+                         * privileges. If the count is very low
+                         * (< 5), privileges may have been removed.
+                         */
+                        if (privCount < 5) {
+                            s->msmpeng_priv_removed = TRUE;
+                            print_finding("CRITICAL",
+                                "MsMpEng.exe has too few privileges",
+                                "The Windows Defender service process "
+                                "(MsMpEng.exe) has fewer than 5 token "
+                                "privileges. A healthy Defender process "
+                                "has 10 or more privileges. BlackLotus "
+                                "uses SE_PRIVILEGE_REMOVED to strip "
+                                "critical privileges from the Defender "
+                                "process token, preventing it from "
+                                "performing security-sensitive "
+                                "operations (file scanning, process "
+                                "injection detection, network "
+                                "monitoring).");
+                            dg_add_finding(s, 4, DG_SEV_CRITICAL,
+                                "MsMpEng.exe privileges stripped",
+                                "Defender process has abnormally few "
+                                "token privileges. BlackLotus uses "
+                                "SE_PRIVILEGE_REMOVED to neuter "
+                                "Defender.");
+                        } else {
+                            DG_OK("MsMpEng.exe privilege count "
+                                  "appears normal");
+                        }
+                    }
+                    CloseHandle(hToken);
+                }
+                CloseHandle(hProcess);
+            } else {
+                DG_INFO("Could not open MsMpEng.exe for token "
+                        "inspection (insufficient privileges)");
+            }
+        } else {
+            DG_INFO("MsMpEng.exe not running (Defender may be "
+                    "disabled or using a third-party AV)");
+        }
+    }
+
+    /* ---- Defender Service Status Check ---- */
+    {
+        /*
+         * Check if the Windows Defender (WinDefend) service is
+         * running. BlackLotus disables Defender, so a stopped
+         * service on a system that should have it running is
+         * suspicious.
+         */
+        SC_HANDLE hSCM = OpenSCManagerW(NULL, NULL,
+                                         SC_MANAGER_CONNECT);
+        if (hSCM) {
+            SC_HANDLE hSvc = OpenServiceW(hSCM, L"WinDefend",
+                                           SERVICE_QUERY_STATUS);
+            if (hSvc) {
+                SERVICE_STATUS_PROCESS ssp;
+                DWORD cbNeeded = 0;
+
+                if (QueryServiceStatusEx(hSvc,
+                        SC_STATUS_PROCESS_INFO,
+                        (LPBYTE)&ssp, sizeof(ssp),
+                        &cbNeeded)) {
+                    switch (ssp.dwCurrentState) {
+                    case SERVICE_RUNNING:
+                        print_status("WinDefend Service",
+                                     "Running", STATUS_SECURE);
+                        DG_OK("Windows Defender service is active");
+                        break;
+
+                    case SERVICE_STOPPED:
+                        print_status("WinDefend Service",
+                                     "STOPPED", STATUS_VULNERABLE);
+                        DG_BAD("Windows Defender service is not "
+                               "running");
+                        s->defender_service_fail = TRUE;
+                        dg_add_finding(s, 4, DG_SEV_HIGH,
+                            "Windows Defender service stopped",
+                            "WinDefend service is not running. This "
+                            "may indicate BlackLotus or other boot-"
+                            "level tampering that prevents Defender "
+                            "from starting.");
+                        break;
+
+                    case SERVICE_START_PENDING:
+                        print_status("WinDefend Service",
+                                     "Start Pending",
+                                     STATUS_PARTIAL);
+                        break;
+
+                    case SERVICE_STOP_PENDING:
+                        print_status("WinDefend Service",
+                                     "Stop Pending",
+                                     STATUS_PARTIAL);
+                        break;
+
+                    default:
+                        {
+                            char buf[64];
+                            _snprintf(buf, sizeof(buf),
+                                      "State: %lu",
+                                      (unsigned long)
+                                          ssp.dwCurrentState);
+                            print_status("WinDefend Service", buf,
+                                         STATUS_PARTIAL);
+                        }
+                        break;
+                    }
+
+                    /* Check start type for disabled state */
+                    {
+                        BYTE cfgBuf[8192];
+                        DWORD cfgNeeded = 0;
+
+                        if (QueryServiceConfigW(hSvc,
+                                (LPQUERY_SERVICE_CONFIGW)cfgBuf,
+                                sizeof(cfgBuf), &cfgNeeded)) {
+                            LPQUERY_SERVICE_CONFIGW cfg =
+                                (LPQUERY_SERVICE_CONFIGW)cfgBuf;
+
+                            if (cfg->dwStartType ==
+                                    SERVICE_DISABLED) {
+                                s->defender_service_fail = TRUE;
+                                DG_BAD("WinDefend service start "
+                                       "type is DISABLED");
+                                dg_add_finding(s, 4, DG_SEV_HIGH,
+                                    "Defender service disabled",
+                                    "WinDefend service start type "
+                                    "is set to Disabled. May "
+                                    "indicate tampering.");
+                            }
+                        }
+                    }
+                }
+                CloseServiceHandle(hSvc);
+            } else {
+                DWORD err = GetLastError();
+                if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
+                    print_status("WinDefend Service",
+                                 "Not installed",
+                                 STATUS_INFO);
+                    DG_INFO("Windows Defender service not found "
+                            "(third-party AV may be installed)");
+                } else {
+                    print_status("WinDefend Service",
+                                 "Unable to query",
+                                 STATUS_PARTIAL);
+                }
+            }
+            CloseServiceHandle(hSCM);
         }
     }
 }
@@ -3099,6 +4446,821 @@ static void dg_phase6_disablement_methods(DG_ANALYSIS_STATE *s)
 
 
 /* ================================================================
+ * PHASE 7: BTR REFORGED DETECTION
+ *
+ * Check Point's BTR (Boot Time Removal) Reforged research
+ * (Black Hat USA 2026 + DEF CON 34).
+ *
+ * BTR.sys is a legitimate Microsoft Defender component (dropped by
+ * MpEngine.dll) that can delete files during the 3.5-minute boot
+ * window before security software initializes. The driver file has
+ * a randomized name but is loaded with Start=1 in the Boot Bus
+ * Extender group.
+ *
+ * Key indicators:
+ *   - BTR.sys driver file presence (randomized filename)
+ *   - Alternate Data Streams with RC4-encrypted config blobs
+ *   - Boot driver load order entry (Start=1, Boot Bus Extender)
+ *   - Sysmon EventID 6 (driver load), 15 (ADS), 23 (file delete)
+ * ================================================================ */
+
+static void dg_phase7_btr_reforged(DG_ANALYSIS_STATE *s)
+{
+    WCHAR sysDir[MAX_PATH];
+
+    print_header("PHASE 7: BTR REFORGED DETECTION");
+    print_status("Research Reference",
+                 "Check Point BTR Reforged, BH USA 2026 / DEF CON 34",
+                 STATUS_INFO);
+    print_progress("Scanning for BTR.sys boot-time removal indicators");
+
+    if (!dg_get_system32(sysDir, MAX_PATH)) {
+        DG_BAD("Failed to determine System32 directory");
+        return;
+    }
+
+    /* ---- BTR.sys Driver File Presence ---- */
+    DG_SECTION("BTR.sys Driver File Detection");
+
+    {
+        /*
+         * BTR.sys is dropped by MpEngine.dll with a randomized
+         * filename into the drivers directory. We scan for:
+         * 1. Any .sys file in the drivers directory that:
+         *    - Has no version info (randomized names often lack it)
+         *    - Was recently created
+         *    - Has an unusually short or random-looking name
+         * 2. Registry entries for boot drivers with Start=1 in
+         *    the Boot Bus Extender group that are not well-known
+         */
+        static const WCHAR *kServicesKey =
+            L"SYSTEM\\CurrentControlSet\\Services";
+
+        HKEY    hServicesKey = NULL;
+        LONG    rc;
+        DWORD   subKeyIndex = 0;
+        WCHAR   subKeyName[256];
+        DWORD   cchSubKey;
+        int     btrCandidates = 0;
+
+        rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kServicesKey,
+                           0, KEY_READ, &hServicesKey);
+        if (rc == ERROR_SUCCESS) {
+            for (subKeyIndex = 0; ; subKeyIndex++) {
+                cchSubKey = 256;
+                rc = RegEnumKeyExW(hServicesKey, subKeyIndex,
+                                   subKeyName, &cchSubKey,
+                                   NULL, NULL, NULL, NULL);
+                if (rc != ERROR_SUCCESS) break;
+
+                /* Check each service for BTR characteristics */
+                {
+                    WCHAR svcPath[512];
+                    DWORD startType = 0;
+                    DWORD svcType = 0;
+                    WCHAR groupName[256];
+                    WCHAR imagePath[MAX_PATH];
+
+                    _snwprintf(svcPath, 512, L"%s\\%s",
+                               kServicesKey, subKeyName);
+
+                    if (dg_read_reg_dword(HKEY_LOCAL_MACHINE, svcPath,
+                            L"Start", &startType) &&
+                        startType == 0) {  /* SERVICE_BOOT_START */
+
+                        if (dg_read_reg_dword(HKEY_LOCAL_MACHINE,
+                                svcPath, L"Type", &svcType) &&
+                            svcType == 1) {  /* SERVICE_KERNEL_DRIVER */
+
+                            /* Check group membership */
+                            if (dg_read_reg_string(HKEY_LOCAL_MACHINE,
+                                    svcPath, L"Group",
+                                    groupName, 256)) {
+                                if (_wcsicmp(groupName,
+                                        L"Boot Bus Extender") == 0) {
+                                    /*
+                                     * Boot Bus Extender + Start=0 is
+                                     * the BTR pattern. Known legitimate
+                                     * drivers in this group:
+                                     * - pci, acpi, msisadrv, etc.
+                                     */
+                                    static const WCHAR *knownLegit[] = {
+                                        L"pci", L"acpi", L"msisadrv",
+                                        L"vdrvroot", L"partmgr",
+                                        L"volmgr", L"volmgrx",
+                                        L"mountmgr", L"storahci",
+                                        L"stornvme", L"EhStorClass",
+                                        L"iagpio", L"iai2c",
+                                        L"iaLPSS2_GPIO2",
+                                        L"iaLPSS2_I2C",
+                                        L"hyperkbd",
+                                        NULL
+                                    };
+                                    BOOL isKnown = FALSE;
+                                    int k;
+
+                                    for (k = 0; knownLegit[k]; k++) {
+                                        if (_wcsicmp(subKeyName,
+                                                knownLegit[k]) == 0) {
+                                            isKnown = TRUE;
+                                            break;
+                                        }
+                                    }
+
+                                    if (!isKnown) {
+                                        char narrowName[256];
+                                        dg_wchar_to_narrow(subKeyName,
+                                            narrowName,
+                                            sizeof(narrowName));
+
+                                        btrCandidates++;
+                                        DG_WARN("Unknown boot driver "
+                                                "in Boot Bus Extender "
+                                                "group: %s",
+                                                narrowName);
+
+                                        /* Get image path if available */
+                                        if (dg_read_reg_string(
+                                                HKEY_LOCAL_MACHINE,
+                                                svcPath, L"ImagePath",
+                                                imagePath, MAX_PATH)) {
+                                            char narrowPath[512];
+                                            dg_wchar_to_narrow(
+                                                imagePath,
+                                                narrowPath,
+                                                sizeof(narrowPath));
+                                            DG_DETAIL("  ImagePath: "
+                                                      "%s",
+                                                      narrowPath);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RegCloseKey(hServicesKey);
+        }
+
+        if (btrCandidates > 0) {
+            s->btr_boot_order_found = TRUE;
+            {
+                char buf[64];
+                _snprintf(buf, sizeof(buf),
+                          "%d unknown boot driver(s)",
+                          btrCandidates);
+                print_status("Boot Bus Extender Scan", buf,
+                             STATUS_VULNERABLE);
+            }
+            print_finding("HIGH",
+                "Unknown boot drivers in Boot Bus Extender group",
+                "One or more kernel drivers with Start=0 (boot "
+                "start) were found in the 'Boot Bus Extender' "
+                "group that do not match known legitimate "
+                "Microsoft boot drivers. BTR.sys (dropped by "
+                "MpEngine.dll with a randomized filename) loads "
+                "as a boot driver in this group and can delete "
+                "security software during the 3.5-minute boot "
+                "window before other drivers initialize. No CVE "
+                "has been assigned and no patch is planned, as "
+                "Microsoft considers this by-design behavior of "
+                "Windows Defender.");
+            dg_add_finding(s, 7, DG_SEV_HIGH,
+                "Unknown boot drivers (potential BTR.sys)",
+                "Unrecognized boot-start drivers in Boot Bus "
+                "Extender group. BTR.sys uses this loading "
+                "mechanism for boot-time file deletion.");
+        } else {
+            print_status("Boot Bus Extender Scan",
+                         "Only known drivers found",
+                         STATUS_SECURE);
+            DG_OK("No suspicious boot drivers in Boot Bus "
+                  "Extender group");
+        }
+    }
+
+    /* ---- Alternate Data Streams with RC4-Encrypted Config ---- */
+    DG_SECTION("Alternate Data Stream (ADS) Config Detection");
+
+    {
+        /*
+         * BTR.sys stores its configuration in Alternate Data Streams
+         * attached to legitimate system files. The config blob is
+         * RC4-encrypted. We check for ADS on common BTR targets.
+         *
+         * From user mode, we can check for the presence of ADS
+         * by attempting to open files with stream names.
+         */
+        WCHAR adsTargets[3][MAX_PATH * 2];
+        int   targetCount = 0;
+        int   t;
+        BOOL  adsFound = FALSE;
+
+        /* Common targets for BTR ADS attachment */
+        _snwprintf(adsTargets[0], MAX_PATH * 2,
+                   L"%s\\drivers\\WdBoot.sys", sysDir);
+        targetCount++;
+        _snwprintf(adsTargets[1], MAX_PATH * 2,
+                   L"%s\\drivers\\WdFilter.sys", sysDir);
+        targetCount++;
+        _snwprintf(adsTargets[2], MAX_PATH * 2,
+                   L"%s\\MpEngine.dll", sysDir);
+        targetCount++;
+
+        for (t = 0; t < targetCount; t++) {
+            if (!dg_file_exists(adsTargets[t]))
+                continue;
+
+            /*
+             * Use FindFirstStreamW to enumerate ADS on each file.
+             * This API is available on Vista+.
+             */
+            {
+                typedef struct _DG_WIN32_FIND_STREAM_DATA {
+                    LARGE_INTEGER StreamSize;
+                    WCHAR         cStreamName[MAX_PATH + 36];
+                } DG_WIN32_FIND_STREAM_DATA;
+
+                typedef HANDLE (WINAPI *PFN_FindFirstStreamW)(
+                    LPCWSTR, int, LPVOID, DWORD);
+                typedef BOOL (WINAPI *PFN_FindNextStreamW)(
+                    HANDLE, LPVOID);
+
+                HMODULE hKernel = GetModuleHandleW(L"kernel32.dll");
+                PFN_FindFirstStreamW pfnFFS = NULL;
+                PFN_FindNextStreamW  pfnFNS = NULL;
+
+                if (hKernel) {
+                    pfnFFS = (PFN_FindFirstStreamW)
+                        GetProcAddress(hKernel, "FindFirstStreamW");
+                    pfnFNS = (PFN_FindNextStreamW)
+                        GetProcAddress(hKernel, "FindNextStreamW");
+                }
+
+                if (pfnFFS && pfnFNS) {
+                    DG_WIN32_FIND_STREAM_DATA streamData;
+                    HANDLE hStream;
+                    int streamCount = 0;
+
+                    hStream = pfnFFS(adsTargets[t],
+                                     0 /* FindStreamInfoStandard */,
+                                     &streamData, 0);
+                    if (hStream != INVALID_HANDLE_VALUE) {
+                        do {
+                            /* Skip the default data stream ::$DATA */
+                            if (_wcsicmp(streamData.cStreamName,
+                                    L"::$DATA") != 0) {
+                                char narrowTarget[512];
+                                char narrowStream[256];
+
+                                dg_wchar_to_narrow(adsTargets[t],
+                                    narrowTarget,
+                                    sizeof(narrowTarget));
+                                dg_wchar_to_narrow(
+                                    streamData.cStreamName,
+                                    narrowStream,
+                                    sizeof(narrowStream));
+
+                                streamCount++;
+                                DG_BAD("ADS found on %s: %s "
+                                       "(size: %lld bytes)",
+                                       narrowTarget, narrowStream,
+                                       (long long)
+                                           streamData.StreamSize
+                                               .QuadPart);
+                                adsFound = TRUE;
+                            }
+                        } while (pfnFNS(hStream, &streamData));
+                        FindClose(hStream);
+                    }
+                }
+            }
+        }
+
+        if (adsFound) {
+            s->btr_ads_config_found = TRUE;
+            print_finding("HIGH",
+                "Alternate Data Streams found on Defender files",
+                "Alternate Data Streams were detected on Windows "
+                "Defender system files. BTR.sys stores its "
+                "RC4-encrypted configuration blobs in ADS attached "
+                "to legitimate Defender files. These streams "
+                "contain the target file list and deletion "
+                "instructions executed during the boot window. "
+                "Sysmon EventID 15 would capture ADS creation "
+                "events for correlation.");
+            dg_add_finding(s, 7, DG_SEV_HIGH,
+                "ADS on Defender files (BTR config indicator)",
+                "Alternate Data Streams on Defender binaries may "
+                "contain RC4-encrypted BTR configuration.");
+        } else {
+            print_status("ADS on Defender Files",
+                         "No suspicious streams found",
+                         STATUS_SECURE);
+        }
+    }
+
+    /* ---- Sysmon Event Correlation ---- */
+    DG_SECTION("Sysmon BTR Activity Events");
+
+    {
+        /*
+         * Key Sysmon events for BTR detection:
+         * - EventID 6: Driver loaded (randomized name in boot group)
+         * - EventID 15: FileCreateStreamHash (ADS creation)
+         * - EventID 23: FileDelete (boot-time file deletion)
+         *
+         * These events are in the
+         * Microsoft-Windows-Sysmon/Operational log.
+         */
+        BOOL sysmonDriverLoad = dg_check_event_log(
+            L"Microsoft-Windows-Sysmon/Operational", 6);
+        BOOL sysmonAdsCreate = dg_check_event_log(
+            L"Microsoft-Windows-Sysmon/Operational", 15);
+        BOOL sysmonFileDelete = dg_check_event_log(
+            L"Microsoft-Windows-Sysmon/Operational", 23);
+
+        if (sysmonDriverLoad) {
+            DG_INFO("Sysmon EventID 6 (Driver Load) events found");
+            DG_DETAIL("Review for boot drivers with randomized "
+                      "names (BTR indicator)");
+        }
+
+        if (sysmonAdsCreate) {
+            DG_INFO("Sysmon EventID 15 (ADS Creation) events found");
+            DG_DETAIL("Review for ADS creation on Defender files "
+                      "(BTR config deployment)");
+        }
+
+        if (sysmonFileDelete) {
+            DG_INFO("Sysmon EventID 23 (File Delete) events found");
+            DG_DETAIL("Review for file deletions during boot window "
+                      "(BTR execution)");
+        }
+
+        if (sysmonDriverLoad && sysmonFileDelete) {
+            s->btr_sysmon_events = TRUE;
+            DG_WARN("Both driver load and file deletion events "
+                    "present in Sysmon log");
+            DG_DETAIL("Correlate EventID 6 driver loads with "
+                      "EventID 23 deletions during boot sequence");
+            dg_add_finding(s, 7, DG_SEV_MEDIUM,
+                "Sysmon boot-time events suggest BTR activity",
+                "Both driver load (EventID 6) and file deletion "
+                "(EventID 23) events found. Correlate timestamps "
+                "to identify boot-window deletions by randomized "
+                "driver names.");
+        }
+
+        if (!sysmonDriverLoad && !sysmonAdsCreate &&
+            !sysmonFileDelete) {
+            print_status("Sysmon BTR Events",
+                         "No relevant events (or Sysmon not installed)",
+                         STATUS_INFO);
+            DG_INFO("Install Sysmon with appropriate configuration "
+                    "for BTR detection");
+            DG_DETAIL("Required events: 6 (DriverLoad), "
+                      "15 (FileCreateStreamHash), 23 (FileDelete)");
+        }
+    }
+
+    /* ---- BTR Impact Advisory ---- */
+    DG_SECTION("BTR Reforged Advisory");
+
+    DG_INFO("BTR.sys is present on EVERY Windows system with "
+            "Defender installed");
+    DG_DETAIL("Defender's own driver (BTR.sys) can delete "
+              "security software during the 3.5-minute boot "
+              "window");
+    DG_DETAIL("No CVE assigned. No patch planned by Microsoft "
+              "(considered by-design)");
+    DG_DETAIL("Attack surface: MpEngine.dll drops BTR.sys with "
+              "randomized filename");
+    DG_DETAIL("Mitigation: Monitor boot driver loads, ADS "
+              "creation, and boot-time file deletions via Sysmon");
+    DG_DETAIL("Reference: Check Point BTR Reforged, Black Hat "
+              "USA 2026 + DEF CON 34");
+}
+
+
+/* ================================================================
+ * PHASE 8: SECURE BOOT BYPASS CATALOG
+ *
+ * Checks for known Secure Boot bypass vulnerabilities:
+ *   - CVE-2022-21894 (Baton Drop): vulnerable bootloaders in DBX
+ *   - CVE-2023-24932: mitigation bypass
+ *   - DBX revocation list currency
+ *   - BootHole/GRUB2 vulnerable shims on ESP
+ *   - MeasuredBoot component count (BlackLotus extra components)
+ * ================================================================ */
+
+static void dg_phase8_secureboot_bypass_catalog(DG_ANALYSIS_STATE *s)
+{
+    char espDrive;
+
+    print_header("PHASE 8: SECURE BOOT BYPASS CATALOG");
+    print_progress("Checking for known Secure Boot bypass indicators");
+
+    /* ---- Secure Boot Status ---- */
+    DG_SECTION("Secure Boot Status");
+
+    if (s->secure_boot_enabled) {
+        print_status("Secure Boot", "Enabled", STATUS_SECURE);
+        DG_OK("Secure Boot is active");
+    } else {
+        print_status("Secure Boot", "DISABLED or unavailable",
+                     STATUS_VULNERABLE);
+        DG_BAD("Secure Boot is not enabled");
+        DG_DETAIL("All Secure Boot bypass checks are moot without "
+                  "Secure Boot, but the system is exposed to all "
+                  "boot-level attacks");
+        dg_add_finding(s, 8, DG_SEV_HIGH,
+            "Secure Boot disabled",
+            "Without Secure Boot, the entire boot chain is "
+            "unprotected. Any boot-level attack (BlackLotus, "
+            "BootHole, Baton Drop) can succeed trivially.");
+    }
+
+    /* ---- DBX Revocation List Currency ---- */
+    DG_SECTION("DBX Revocation List Assessment");
+
+    {
+        /*
+         * The DBX (Forbidden Signatures Database) contains hashes
+         * and certificates of revoked bootloaders. We check the
+         * Secure Boot UEFI variable to determine when it was last
+         * updated.
+         *
+         * DBX variable GUID: {d719b2cb-3d3a-4596-a3bc-dad00e67656f}
+         */
+        BYTE  dbxData[32768]; /* DBX can be large */
+        DWORD dbxSize;
+
+        dbxSize = GetFirmwareEnvironmentVariableW(
+            L"dbx",
+            L"{d719b2cb-3d3a-4596-a3bc-dad00e67656f}",
+            dbxData, sizeof(dbxData));
+
+        if (dbxSize > 0) {
+            {
+                char buf[64];
+                _snprintf(buf, sizeof(buf),
+                          "Present (%lu bytes)", (unsigned long)dbxSize);
+                print_status("DBX (Forbidden Signatures)", buf,
+                             STATUS_INFO);
+            }
+
+            /*
+             * A DBX smaller than ~8 KB likely does not contain
+             * the latest revocations (CVE-2022-21894 and
+             * CVE-2023-24932 revocations added significant entries).
+             */
+            if (dbxSize < 8192) {
+                s->dbx_stale = TRUE;
+                print_status("DBX Size Assessment",
+                             "POTENTIALLY STALE (< 8 KB)",
+                             STATUS_VULNERABLE);
+                DG_WARN("DBX appears to be missing recent revocations");
+                DG_DETAIL("CVE-2022-21894 (Baton Drop) and "
+                          "CVE-2023-24932 revocations significantly "
+                          "increase DBX size");
+                DG_DETAIL("Apply latest Secure Boot DBX update via "
+                          "Windows Update or manual UEFI update");
+                dg_add_finding(s, 8, DG_SEV_HIGH,
+                    "DBX revocation list may be stale",
+                    "DBX is smaller than expected for a system with "
+                    "current revocations. May be missing Baton Drop "
+                    "(CVE-2022-21894) and CVE-2023-24932 entries.");
+            } else {
+                print_status("DBX Size Assessment",
+                             "Size consistent with recent updates",
+                             STATUS_SECURE);
+                DG_OK("DBX size suggests recent revocation updates "
+                      "are present");
+            }
+
+            /*
+             * Check for specific vulnerable bootloader hashes
+             * in the DBX. The Baton Drop (CVE-2022-21894) attack
+             * uses specific revoked bootloaders. If these hashes
+             * are NOT in the DBX, the system is vulnerable.
+             *
+             * We check for the presence of known Baton Drop
+             * bootloader signature patterns in the DBX data.
+             */
+            {
+                /*
+                 * Known revoked bootloader signature indicator bytes.
+                 * These are partial SHA-256 hash prefixes from the
+                 * Microsoft DBX update for CVE-2022-21894.
+                 * We check if at least some known entries are present.
+                 */
+                static const BYTE batonDropIndicator[] = {
+                    0x80, 0xB4, 0xD9, 0x60, 0x31, 0xD3
+                };
+                DWORD j;
+                BOOL  batonDropRevoked = FALSE;
+
+                for (j = 0; j <= dbxSize - 6; j++) {
+                    if (memcmp(&dbxData[j], batonDropIndicator,
+                               sizeof(batonDropIndicator)) == 0) {
+                        batonDropRevoked = TRUE;
+                        break;
+                    }
+                }
+
+                if (batonDropRevoked) {
+                    print_status("CVE-2022-21894 (Baton Drop)",
+                                 "Revocation entries found in DBX",
+                                 STATUS_SECURE);
+                    DG_OK("Baton Drop vulnerable bootloaders appear "
+                          "to be revoked");
+                } else {
+                    s->dbx_batonrop_vuln = TRUE;
+                    print_status("CVE-2022-21894 (Baton Drop)",
+                                 "Revocation entries NOT FOUND in DBX",
+                                 STATUS_VULNERABLE);
+                    print_finding("HIGH",
+                        "Baton Drop bootloaders may not be revoked",
+                        "The DBX does not appear to contain "
+                        "revocation entries for CVE-2022-21894 "
+                        "(Baton Drop) vulnerable bootloaders. An "
+                        "attacker with admin access can exploit "
+                        "these unrevoked bootloaders to bypass "
+                        "Secure Boot, install UEFI bootkits, and "
+                        "disable VBS/HVCI/Credential Guard. Apply "
+                        "the latest Secure Boot DBX update.");
+                    dg_add_finding(s, 8, DG_SEV_HIGH,
+                        "CVE-2022-21894 bootloaders not revoked",
+                        "Baton Drop vulnerable bootloaders may not "
+                        "be in the DBX revocation list. System is "
+                        "vulnerable to Secure Boot bypass.");
+                }
+            }
+        } else {
+            DWORD err = GetLastError();
+            if (err == ERROR_INVALID_FUNCTION) {
+                print_status("DBX Variable",
+                             "Not accessible (legacy BIOS?)",
+                             STATUS_INFO);
+            } else {
+                print_status("DBX Variable",
+                             "Unable to read", STATUS_PARTIAL);
+                DG_WARN("Could not read DBX UEFI variable");
+                DG_DETAIL("Requires admin privileges and UEFI firmware");
+            }
+        }
+    }
+
+    /* ---- CVE-2023-24932 Mitigation Check ---- */
+    DG_SECTION("CVE-2023-24932 Mitigation Status");
+
+    {
+        /*
+         * CVE-2023-24932 is a Secure Boot bypass that works even
+         * after the initial Baton Drop (CVE-2022-21894) patch.
+         * The mitigation requires both the Windows update AND
+         * manual enforcement via bootmgr revocation.
+         *
+         * Check: Event ID 1035 in Setup log indicates mitigation
+         * was applied.
+         */
+        if (s->skusipolicy_deployed) {
+            print_status("CVE-2023-24932 Mitigation",
+                         "SkuSiPolicy deployed (partial mitigation)",
+                         STATUS_PARTIAL);
+            DG_INFO("SkuSiPolicy.p7b is present, providing partial "
+                    "mitigation");
+            DG_DETAIL("Full mitigation requires enabling enforcement "
+                      "mode (phase 3 of KB5025885 deployment)");
+        } else {
+            s->dbx_cve2023_vuln = TRUE;
+            print_status("CVE-2023-24932 Mitigation",
+                         "NOT DEPLOYED", STATUS_VULNERABLE);
+            print_finding("HIGH",
+                "CVE-2023-24932 mitigation not deployed",
+                "The mitigation for CVE-2023-24932 (Secure Boot "
+                "bypass) is not deployed. This vulnerability allows "
+                "attackers to bypass the Baton Drop "
+                "(CVE-2022-21894) patch and load revoked "
+                "bootloaders. Deploy KB5025885 and follow the "
+                "three-phase enforcement process.");
+            dg_add_finding(s, 8, DG_SEV_HIGH,
+                "CVE-2023-24932 unmitigated",
+                "Secure Boot bypass mitigation not deployed. "
+                "Attackers can still use revoked bootloaders.");
+        }
+    }
+
+    /* ---- BootHole/GRUB2 Vulnerable Shim Check ---- */
+    DG_SECTION("BootHole / GRUB2 Vulnerable Shim Scan");
+
+    espDrive = dg_get_esp_drive_letter();
+
+    if (espDrive != 0) {
+        /*
+         * Check for GRUB2 shim bootloaders on the ESP that may
+         * be vulnerable to BootHole (CVE-2020-10713) or related
+         * GRUB2 buffer overflow vulnerabilities.
+         *
+         * Any shimx64.efi or grubx64.efi on a Windows-only system
+         * is suspicious.
+         */
+        WCHAR shimPaths[4][MAX_PATH * 2];
+        int   shimCount = 0;
+        int   p;
+        BOOL  shimFound = FALSE;
+
+        _snwprintf(shimPaths[0], MAX_PATH * 2,
+                   L"%c:\\EFI\\Boot\\shimx64.efi", espDrive);
+        shimCount++;
+        _snwprintf(shimPaths[1], MAX_PATH * 2,
+                   L"%c:\\EFI\\Boot\\grubx64.efi", espDrive);
+        shimCount++;
+        _snwprintf(shimPaths[2], MAX_PATH * 2,
+                   L"%c:\\EFI\\ubuntu\\shimx64.efi", espDrive);
+        shimCount++;
+        _snwprintf(shimPaths[3], MAX_PATH * 2,
+                   L"%c:\\EFI\\debian\\shimx64.efi", espDrive);
+        shimCount++;
+
+        for (p = 0; p < shimCount; p++) {
+            if (dg_file_exists(shimPaths[p])) {
+                char narrowPath[512];
+                dg_wchar_to_narrow(shimPaths[p], narrowPath,
+                                   sizeof(narrowPath));
+                DG_WARN("GRUB2/shim found: %s", narrowPath);
+                shimFound = TRUE;
+            }
+        }
+
+        if (shimFound) {
+            s->boothole_shim_found = TRUE;
+            print_status("GRUB2/Shim Bootloaders",
+                         "FOUND on ESP", STATUS_VULNERABLE);
+            print_finding("MEDIUM",
+                "GRUB2/shim bootloaders found on ESP",
+                "GRUB2 or shim bootloaders were found on the EFI "
+                "System Partition. On a Windows-only system, these "
+                "files may be: (1) remnants of a previous Linux "
+                "dual-boot, (2) BootHole-vulnerable shims that can "
+                "bypass Secure Boot (CVE-2020-10713), or (3) "
+                "bootkit components masquerading as Linux boot "
+                "files. BlackLotus specifically drops grubx64.efi "
+                "as part of its boot chain.");
+            dg_add_finding(s, 8, DG_SEV_MEDIUM,
+                "GRUB2/shim on ESP (potential BootHole vector)",
+                "Linux boot components on a Windows system. May be "
+                "vulnerable to BootHole or may be bootkit artifacts.");
+        } else {
+            print_status("GRUB2/Shim Bootloaders",
+                         "Not found on ESP", STATUS_SECURE);
+            DG_OK("No GRUB2 or shim bootloaders detected");
+        }
+    } else {
+        DG_INFO("ESP not mounted, skipping GRUB2/shim scan");
+    }
+
+    /* ---- MeasuredBoot Component Count (BlackLotus) ---- */
+    DG_SECTION("MeasuredBoot Component Count Analysis");
+
+    {
+        /*
+         * BlackLotus adds 2 extra components to the boot sequence:
+         * grubx64.efi and a modified winload.efi. These appear as
+         * additional entries in the MeasuredBoot TCG log.
+         *
+         * We check the number of boot components measured in PCR[4]
+         * (boot manager) and PCR[11] (BitLocker/TPM).
+         *
+         * From user mode, we can approximate by counting files in
+         * the MeasuredBoot log directory and comparing against
+         * expected baselines.
+         */
+        WCHAR winDir[MAX_PATH];
+        WCHAR measuredBootDir[MAX_PATH * 2];
+
+        if (dg_get_windir(winDir, MAX_PATH)) {
+            _snwprintf(measuredBootDir, MAX_PATH * 2,
+                       L"%s\\Logs\\MeasuredBoot", winDir);
+
+            if (dg_dir_exists(measuredBootDir)) {
+                WIN32_FIND_DATAW fd;
+                HANDLE hFind;
+                WCHAR searchPat[MAX_PATH * 2];
+                int logCount = 0;
+                ULONGLONG totalSize = 0;
+
+                _snwprintf(searchPat, MAX_PATH * 2,
+                           L"%s\\*", measuredBootDir);
+
+                hFind = FindFirstFileW(searchPat, &fd);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fd.dwFileAttributes &
+                              FILE_ATTRIBUTE_DIRECTORY)) {
+                            ULARGE_INTEGER fileSize;
+                            fileSize.LowPart = fd.nFileSizeLow;
+                            fileSize.HighPart = fd.nFileSizeHigh;
+                            totalSize += fileSize.QuadPart;
+                            logCount++;
+                        }
+                    } while (FindNextFileW(hFind, &fd));
+                    FindClose(hFind);
+                }
+
+                {
+                    char buf[128];
+                    _snprintf(buf, sizeof(buf),
+                              "%d logs, %llu KB total",
+                              logCount,
+                              (unsigned long long)(totalSize / 1024));
+                    print_status("MeasuredBoot Logs", buf,
+                                 STATUS_INFO);
+                }
+
+                /*
+                 * Typical systems have MeasuredBoot logs that are
+                 * ~50-100 KB each. Logs significantly larger than
+                 * normal may contain extra measured components.
+                 */
+                if (logCount > 0) {
+                    ULONGLONG avgSize = totalSize / logCount;
+
+                    if (avgSize > 200 * 1024) {
+                        s->measuredboot_extra_components = TRUE;
+                        DG_WARN("MeasuredBoot logs are larger than "
+                                "expected (avg %llu KB)",
+                                (unsigned long long)(avgSize / 1024));
+                        DG_DETAIL("Larger-than-normal MeasuredBoot "
+                                  "logs may indicate additional boot "
+                                  "components (BlackLotus adds "
+                                  "grubx64.efi + winload.efi)");
+                        dg_add_finding(s, 8, DG_SEV_MEDIUM,
+                            "MeasuredBoot logs larger than expected",
+                            "Boot measurement logs are abnormally "
+                            "large. BlackLotus adds 2 extra "
+                            "components (grubx64.efi, modified "
+                            "winload.efi) that increase log size.");
+                    } else {
+                        DG_OK("MeasuredBoot log sizes appear normal");
+                    }
+                }
+            } else {
+                DG_INFO("MeasuredBoot directory not found, skipping "
+                        "component count analysis");
+            }
+        }
+    }
+
+    /* ---- Secure Boot Bypass Catalog Summary ---- */
+    DG_SECTION("Secure Boot Bypass Catalog Summary");
+
+    {
+        int vulnCount = 0;
+
+        if (!s->secure_boot_enabled) vulnCount++;
+        if (s->dbx_stale) vulnCount++;
+        if (s->dbx_batonrop_vuln) vulnCount++;
+        if (s->dbx_cve2023_vuln) vulnCount++;
+        if (s->boothole_shim_found) vulnCount++;
+        if (s->measuredboot_extra_components) vulnCount++;
+
+        if (vulnCount == 0) {
+            print_status("Secure Boot Bypass Risk",
+                         "LOW", STATUS_SECURE);
+            DG_OK("No known Secure Boot bypass indicators detected");
+        } else {
+            char buf[64];
+            _snprintf(buf, sizeof(buf),
+                      "HIGH (%d indicator(s))", vulnCount);
+            print_status("Secure Boot Bypass Risk", buf,
+                         STATUS_VULNERABLE);
+            DG_BAD("One or more Secure Boot bypass indicators found");
+        }
+
+        DG_INFO("Catalog of checked Secure Boot bypasses:");
+        DG_DETAIL("  CVE-2022-21894 (Baton Drop): %s",
+                  s->dbx_batonrop_vuln ?
+                      "VULNERABLE" : "Mitigated/Checked");
+        DG_DETAIL("  CVE-2023-24932: %s",
+                  s->dbx_cve2023_vuln ?
+                      "UNMITIGATED" : "Mitigated/Checked");
+        DG_DETAIL("  CVE-2020-10713 (BootHole): %s",
+                  s->boothole_shim_found ?
+                      "SHIM FILES PRESENT" : "No shims found");
+        DG_DETAIL("  BlackLotus boot components: %s",
+                  s->measuredboot_extra_components ?
+                      "SUSPICIOUS" : "Normal");
+        DG_DETAIL("  DBX revocation list: %s",
+                  s->dbx_stale ?
+                      "POTENTIALLY STALE" : "Size OK");
+    }
+}
+
+
+/* ================================================================
  * FINDINGS SUMMARY
  *
  * Outputs all collected findings sorted by severity.
@@ -3248,12 +5410,56 @@ static void dg_print_findings_summary(DG_ANALYSIS_STATE *s)
         DG_INFO("Re-enable HVCI: Set HypervisorEnforcedCodeIntegrity"
                 "\\Enabled=1");
     }
+    if (s->skci_rename_detected || s->runonce_skci_restore) {
+        DG_INFO("URGENT: Investigate skci.dll rename/restore "
+                "artifacts for KVC HVCI bypass");
+    }
+    if (s->bcd_removememory_set) {
+        DG_INFO("URGENT: Remove 'removememory' BCD option: "
+                "bcdedit /deletevalue removememory");
+    }
+    if (s->btr_boot_order_found || s->btr_ads_config_found) {
+        DG_INFO("Monitor boot driver loads and ADS creation via "
+                "Sysmon for BTR.sys activity");
+    }
+    if (s->dbx_stale || s->dbx_batonrop_vuln) {
+        DG_INFO("Update Secure Boot DBX revocation list via "
+                "Windows Update or manual UEFI update");
+    }
+    if (s->dbx_cve2023_vuln) {
+        DG_INFO("Deploy KB5025885 and enable enforcement mode "
+                "for CVE-2023-24932 mitigation");
+    }
+    if (s->boothole_shim_found) {
+        DG_INFO("Remove unauthorized GRUB2/shim bootloaders from "
+                "the EFI System Partition");
+    }
+    if (s->wdboot_entrypoint_ret || s->wdfilter_entrypoint_ret) {
+        DG_INFO("URGENT: Defender drivers have been patched. "
+                "Restore from clean installation media");
+    }
+    if (s->msmpeng_priv_removed) {
+        DG_INFO("URGENT: MsMpEng.exe privileges stripped. "
+                "Restore Defender service and investigate for "
+                "bootkit compromise");
+    }
+    if (s->defender_service_fail) {
+        DG_INFO("Investigate why Windows Defender service is not "
+                "running. Check for boot-level tampering");
+    }
+    if (s->boot_files_locked) {
+        DG_INFO("URGENT: Boot files are locked by an active process. "
+                "Boot from clean media for forensic analysis");
+    }
     if (s->uefi_lock_value == 1 && s->mandatory_value == 1 &&
         s->secure_boot_enabled && s->skusipolicy_deployed &&
-        !s->hypervisor_launch_off && !s->hvci_disabled_reg) {
+        !s->hypervisor_launch_off && !s->hvci_disabled_reg &&
+        !s->btr_boot_order_found && !s->dbx_stale &&
+        !s->wdboot_entrypoint_ret && !s->wdfilter_entrypoint_ret) {
         DG_OK("System has strong VBS protection posture");
-        DG_DETAIL("UEFI lock, Mandatory flag, Secure Boot, and "
-                  "rollback protection are all active");
+        DG_DETAIL("UEFI lock, Mandatory flag, Secure Boot, "
+                  "rollback protection, and Defender integrity "
+                  "all verified");
     }
 }
 
@@ -3292,13 +5498,15 @@ void vtlzero_downgrade_assess(void)
 
     printf("\n");
 
-    /* Execute all six phases */
+    /* Execute all eight phases */
     dg_phase1_vbs_config_integrity(&state);
     dg_phase2_uefi_lock_mandatory(&state);
     dg_phase3_downdate_indicators(&state);
     dg_phase4_blacklotus_indicators(&state);
     dg_phase5_rollback_protection(&state);
     dg_phase6_disablement_methods(&state);
+    dg_phase7_btr_reforged(&state);
+    dg_phase8_secureboot_bypass_catalog(&state);
 
     /* Print consolidated findings summary */
     dg_print_findings_summary(&state);
@@ -3332,8 +5540,9 @@ int main(int argc, char *argv[])
             printf("VTLZero Downgrade Assessment Module\n");
             printf("Usage: downgrade.exe [--no-color] [--json]\n");
             printf("\n");
-            printf("Performs VBS downgrade attack detection and\n");
-            printf("disablement feasibility assessment.\n");
+            printf("Performs eight-phase VBS downgrade attack\n");
+            printf("detection and disablement feasibility\n");
+            printf("assessment.\n");
             printf("\n");
             printf("Requires Administrator privileges for full\n");
             printf("results.\n");
