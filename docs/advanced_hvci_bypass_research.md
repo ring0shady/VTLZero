@@ -1064,3 +1064,78 @@ VTLZero should:
 21. Outflank (2026). "PatchGuard Peekaboo."
 22. ExploitReversing (2026). "Data-Only Windows Kernel Exploitation." POC 2026.
 23. VMCALL.IO (2025). "Porting a Windows Kernel data-only exploit technique to 24H2."
+
+---
+
+## APPENDIX D: Coordinator Review - Additional Findings (Dec 2026)
+
+### KeyJumper Deep Dive (Slowerzs blog, confirmed)
+- longjmp is a valid kCFG call target; its internal helper restores saved registers and jumps to saved RIP without CFG check
+- Attacker needs control of first argument (points to saved context / jmp_buf)
+- KeCheckStackAndTargetAddress constraints: new RIP must be kernel address, new RSP must be within current thread's kernel stack bounds
+- kCET checks return addresses against shadow stack but NOT where they were originally pushed (architectural gap exploited by JOP chain)
+- Chain saves rax after each call to memory and reuses it later, pivots between payload segments
+- Demo: admin-to-kernel keylogger via win32k session-state function + keyboard-state map + MDL mapping to userland
+- Offsets in include/jop/offsets.h, hardcoded for Windows 11 22H2 build 22261.4890
+- GitHub: https://github.com/Slowerzs/KeyJumper
+
+### Synacktiv SSTIC 2025 (PDF confirmed)
+- Paper title: "Analyzing the Windows kernel shadow stack mitigation"
+- kCET activation: nt!KiInitializeKernelShadowStacks sets CR4.CET bit 23, configures IA32_S_CET MSR (SH_STK_EN bit)
+- Globals: nt!KiKernelCetEnabled, nt!KiKernelCetAuditModeEnabled
+- Shadow stack allocation in nt!KeInitThread
+- Confirmed: "JOP gadgets can still be used (they do not modify the stack)"
+
+### V-i-x-x Syscall Table Hijack (GitHub, confirmed)
+- Temporarily hijacks KiServiceTable (SSDT) for kernel code execution
+- Claims bypass of: kCFG, kCET, W^X, hypervisor protections, VBS
+- "No KCET violations, as we are not overwriting any return addresses in the stack"
+- Can chain multiple ROP gadgets through hijacked syscall entry
+
+### EuskalHack 2026 - Juan Sacco (confirmed via PDF + multiple sources)
+- Talk: "Subverting the Windows Kernel with VBS/HVCI/kCET enabled"
+- Live demo: SYSTEM access on fully updated Windows 11 with VBS/HVCI/kCET
+- Techniques: SSDT hijack, Shadow SSDT hijack, token manipulation
+- All data-only: "No new kernel code, No ROP stack, Data mutation only"
+- Presented again at Hack.lu 2026 as workshop: "Kernel Primitives to Code Execution on Windows 11 VBS/HVCI/kCET"
+- PDF: https://euskalhack.org/securitycongress2026/PDF/Subverting_Windows_Kernel_VBS_HVCI_EuskalHack2026_JuanSacco.pdf
+
+### Outflank PatchGuard Peekaboo (Jan 2026, confirmed)
+- Key finding: "Data manipulation is the only viable path" under HVCI
+- IDT is marked read-only through EPT (hook impossible from VTL0)
+- PatchGuard does NOT monitor function pointers in kernel data sections or heap
+- EPROCESS unlinking with microsecond-window repair demonstrated
+
+### KVC Framework (WESMAR, 2025-2026, confirmed)
+- Three DSE bypass modes on HVCI/VBS systems:
+  1. Direct g_CiOptions patch (offline semantic probe, no PDB, no network)
+  2. SeCiCallbacks redirection via ZwFlushInstructionCache (--safe, PatchGuard-compatible)
+  3. HVCI-aware path: skci.dll rename + RunOnce (one reboot)
+- "Next-Generation DSE Bypass": PatchGuard-safe SeCiCallbacks/ZwFlushInstructionCache redirection
+- Heuristic kernel offset scanner: FindKernelOffsetsLocally (three independent passes)
+- BootBypass: native subsystem app executing during boot, patches SeCiCallbacks before Defender loads
+- Also includes PP/PPL manipulation for LSASS dumping
+- 351 GitHub stars, actively maintained
+- URLs: https://github.com/wesmar/kvc, https://github.com/wesmar/BootBypass, https://kvc.pl
+
+### BTR Reforged (Check Point, Jiří Vinopal, BH USA 2026 + DEF CON 34)
+- BTR.sys = Microsoft Defender Boot-Time Removal driver (signed, present on every Windows machine)
+- RC4-encrypted transaction format with same hardcoded key across 18 signed builds (Windows 7 through 11 25H2)
+- "Golden Window": ~3.5 minutes where filesystem is writable but Defender user-mode services haven't loaded
+- Operations: arbitrary Ring 0 file delete, registry delete, file rename
+- BTR_CLI PoC: constructs valid encrypted payloads to instruct BTR.sys
+- Live demo at Black Hat: wiped full Defender stack off patched Windows 11 25H2 with Tamper Protection ON
+- BTR.sys dropped by MpEngine.dll with randomized filename, reads config from Alternate Data Stream
+- No CVE assigned, no patch planned by Microsoft
+- Requires: local admin + SeLoadDriverPrivilege
+- Detection: Sysmon EventIDs 6 (driver load), 11 (file create), 12/13 (registry), 15 (ADS), 23 (file delete)
+- URL: https://research.checkpoint.com/2026/btr-reforged-weaponizing-defenders-remediation-driver-as-a-kernel-operation-primitive/
+
+### Windows Recall Enclaves (confirmed via Doyensec + multiple sources)
+- Three Recall enclave DLLs: snapshot_support.dll, settings_support.dll, storage_support.dll
+- storage_support.dll contains complete database schema (CREATE TABLE statements in plaintext strings)
+- VBS enclave described as "rock solid" by security researchers
+- Weakness is in the rendering pipeline (VTL0 side), not the enclave itself
+- TotalRecall tool (xaitax) extracts data from the rendering process, not the enclave
+- Enclave uses AES-256-GCM with sealed keys, TPM + VBS-linked protections
+- High-value BYOVE target if vulnerable version found (handles all user screenshots)
