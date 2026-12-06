@@ -167,21 +167,27 @@ if %ERRORLEVEL% neq 0 (
 
 :check_sdk
 REM ----------------------------------------------------------------
-REM  Auto-detect Windows SDK and fix missing INCLUDE/LIB paths
+REM  Verify Windows SDK is actually usable
 REM
-REM  VS 2026 (v18) has a known issue where vcvarsall.bat sometimes
-REM  does not add the Windows SDK paths to INCLUDE and LIB.
-REM  We detect and fix this automatically.
+REM  VS 2026 (v18) has a known issue where vcvarsall.bat adds
+REM  Windows SDK paths to INCLUDE even when the SDK files are NOT
+REM  installed on disk. We verify windows.h actually exists.
 REM ----------------------------------------------------------------
 
-REM Check if Windows SDK headers are already in INCLUDE
-echo %INCLUDE% | findstr /i "Windows Kits" >nul 2>nul
+REM Try to compile a trivial test to see if windows.h is reachable
+echo #include ^<windows.h^> > "%TEMP%\vtlzero_sdk_test.c"
+echo int main(void){return 0;} >> "%TEMP%\vtlzero_sdk_test.c"
+cl /nologo /c /Fo:"%TEMP%\vtlzero_sdk_test.obj" "%TEMP%\vtlzero_sdk_test.c" >nul 2>nul
 if %ERRORLEVEL% equ 0 (
-    echo [+] Windows SDK paths already configured.
+    echo [+] Windows SDK verified: windows.h compiles OK.
+    del /q "%TEMP%\vtlzero_sdk_test.c" 2>nul
+    del /q "%TEMP%\vtlzero_sdk_test.obj" 2>nul
     exit /b 0
 )
+del /q "%TEMP%\vtlzero_sdk_test.c" 2>nul
+del /q "%TEMP%\vtlzero_sdk_test.obj" 2>nul
 
-echo [!] Windows SDK not in INCLUDE path, auto-detecting...
+echo [!] windows.h not found or not compilable, auto-detecting SDK...
 
 REM Find Windows SDK installation
 set "WINSDK_ROOT="
@@ -244,6 +250,27 @@ set "LIB=!LIB!;!WINSDK_ROOT!\Lib\!WINSDK_VER!\ucrt\x64"
 set "LIB=!LIB!;!WINSDK_ROOT!\Lib\!WINSDK_VER!\um\x64"
 
 echo [+] SDK include and library paths added to environment.
+
+REM Final verification: try compiling with the new paths
+echo #include ^<windows.h^> > "%TEMP%\vtlzero_sdk_test2.c"
+echo int main(void){return 0;} >> "%TEMP%\vtlzero_sdk_test2.c"
+cl /nologo /c /Fo:"%TEMP%\vtlzero_sdk_test2.obj" "%TEMP%\vtlzero_sdk_test2.c" >nul 2>nul
+if %ERRORLEVEL% neq 0 (
+    del /q "%TEMP%\vtlzero_sdk_test2.c" 2>nul
+    echo.
+    echo [-] Error: windows.h still not compilable after adding SDK paths.
+    echo     The SDK headers may be corrupted or incomplete.
+    echo.
+    echo     Fix: Open Visual Studio Installer ^> Modify ^> Individual Components
+    echo     1. UNCHECK "Windows 11 SDK" and click Modify
+    echo     2. After it finishes, CHECK it again and click Modify
+    echo     3. This forces a reinstall of the SDK files.
+    echo.
+    exit /b 1
+)
+del /q "%TEMP%\vtlzero_sdk_test2.c" 2>nul
+del /q "%TEMP%\vtlzero_sdk_test2.obj" 2>nul
+echo [+] Verified: windows.h compiles with manually added SDK paths.
 exit /b 0
 
 REM ----------------------------------------------------------------
