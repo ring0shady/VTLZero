@@ -15,6 +15,8 @@
  *   VTLZero.exe dataonly     Data-only kernel attack feasibility
  *   VTLZero.exe securekernel Secure Kernel attack surface analysis
  *   VTLZero.exe trustlet     IUM trustlet enumeration and analysis
+ *   VTLZero.exe sscn_audit   SSCN vulnerability pattern auditor
+ *   VTLZero.exe enclave_audit Deep enclave DLL vulnerability auditor
  *   VTLZero.exe assess       Full security posture assessment (flagship)
  *   VTLZero.exe all          Run every module sequentially
  *   VTLZero.exe --help       Show help
@@ -28,7 +30,7 @@
  *     cl /W4 /O2 /DVTLZERO_FULL_BUILD main.c output.c sysinfo.c
  *        vbs_state.c credguard.c blocklist.c hypercall.c
  *        enclave.c downgrade.c dataonly.c securekernel.c
- *        trustlet.c assess.c
+ *        trustlet.c assess.c sscn_auditor.c enclave_auditor.c
  *        /link advapi32.lib bcrypt.lib crypt32.lib ntdll.lib
  *              setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib
  */
@@ -56,6 +58,8 @@
 #include "securekernel.h"
 #include "trustlet.h"
 #include "assess.h"
+#include "sscn_auditor.h"
+#include "enclave_auditor.h"
 #endif
 
 /* ----------------------------------------------------------------
@@ -77,6 +81,10 @@ static int cmd_downgrade(void);
 static int cmd_dataonly(void);
 static int cmd_securekernel(void);
 static int cmd_trustlet(void);
+
+/* Zero-day hunting modules (Round 3) */
+static int cmd_sscn_audit(void);
+static int cmd_enclave_audit(void);
 
 /* Meta-commands */
 static int cmd_assess(void);
@@ -148,6 +156,11 @@ static void print_usage(void)
     printf("  securekernel   Analyze Secure Kernel SSCN attack surface\n");
     printf("\n");
 
+    printf("Zero-Day Hunting:\n");
+    printf("  sscn_audit     SSCN vulnerability pattern auditor\n");
+    printf("  enclave_audit  Deep enclave DLL vulnerability auditor\n");
+    printf("\n");
+
     printf("Assessment Commands:\n");
     printf("  assess         Full security posture assessment with scoring\n");
     printf("  all            Run every module sequentially\n");
@@ -199,6 +212,10 @@ static const Command s_commands[] = {
     { "downgrade",    cmd_downgrade,    "VBS downgrade detection and assessment"    },
     { "dataonly",     cmd_dataonly,     "Data-only kernel attack feasibility"       },
     { "securekernel", cmd_securekernel, "Secure Kernel attack surface analysis"    },
+
+    /* Zero-day hunting */
+    { "sscn_audit",    cmd_sscn_audit,    "SSCN vulnerability pattern auditor"     },
+    { "enclave_audit", cmd_enclave_audit, "Deep enclave DLL vulnerability auditor" },
 
     /* Assessment */
     { "assess",       cmd_assess,       "Full security posture assessment"          },
@@ -778,6 +795,98 @@ static int cmd_trustlet(void)
 }
 
 /* ----------------------------------------------------------------
+ * cmd_sscn_audit - SSCN vulnerability pattern auditor
+ *
+ * Systematically audits Secure System Call Numbers (SSCNs) in
+ * securekernel.exe for vulnerability research prioritization.
+ * Identifies double-fetch candidates, unaudited SSCNs, and
+ * generates fuzzing harness templates.
+ * ---------------------------------------------------------------- */
+static int cmd_sscn_audit(void)
+{
+#ifdef VTLZERO_FULL_BUILD
+    vtlzero_sscn_audit();
+    return 0;
+#else
+    {
+        const char *tbl_cols[] = { "Analysis", "Target", "Status" };
+        const char *row1[]     = { "SSCN reachability",   "272 SSCNs",    "Pending" };
+        const char *row2[]     = { "Vuln patterns",       "10 classes",   "Pending" };
+        const char *row3[]     = { "Double-fetch scan",   "29 candidates","Pending" };
+        const char *row4[]     = { "Fuzzing templates",   "17 harnesses", "Pending" };
+
+        print_header("SSCN VULNERABILITY AUDITOR");
+
+        print_status("Module", "sscn_auditor (zero-day hunting)", STATUS_INFO);
+        print_status("Implementation", "Skeleton ready", STATUS_PARTIAL);
+
+        print_table_header(tbl_cols, 3);
+        print_table_row(row1, 3);
+        print_table_row(row2, 3);
+        print_table_row(row3, 3);
+        print_table_row(row4, 3);
+
+        printf("\n");
+
+        print_finding("INFO", "SSCN Auditor module not linked",
+                      "Rebuild with VTLZERO_FULL_BUILD defined to "
+                      "enable the SSCN auditor. The module audits all "
+                      "272 Secure System Call Numbers for vulnerability "
+                      "patterns including TOCTOU double-fetch, MDL trust, "
+                      "integer overflow, and type confusion. Generates "
+                      "fuzzing harness templates and research priorities.");
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
+ * cmd_enclave_audit - Deep enclave DLL vulnerability auditor
+ *
+ * Performs deep analysis of VBS enclave DLLs to identify zero-day
+ * vulnerability patterns, unaudited attack surface, and research
+ * priorities. Extends basic enclave enumeration with export-level
+ * analysis and pattern matching.
+ * ---------------------------------------------------------------- */
+static int cmd_enclave_audit(void)
+{
+#ifdef VTLZERO_FULL_BUILD
+    vtlzero_enclave_audit();
+    return 0;
+#else
+    {
+        const char *tbl_cols[] = { "Analysis", "Target", "Status" };
+        const char *row1[]     = { "Deep DLL discovery", "8 locations",  "Pending" };
+        const char *row2[]     = { "Export risk scoring", "All exports", "Pending" };
+        const char *row3[]     = { "Vuln pattern match",  "6 classes",  "Pending" };
+        const char *row4[]     = { "BYOVE version hunt",  "6 paths",    "Pending" };
+
+        print_header("ENCLAVE DLL VULNERABILITY AUDITOR");
+
+        print_status("Module", "enclave_auditor (zero-day hunting)", STATUS_INFO);
+        print_status("Implementation", "Skeleton ready", STATUS_PARTIAL);
+
+        print_table_header(tbl_cols, 3);
+        print_table_row(row1, 3);
+        print_table_row(row2, 3);
+        print_table_row(row3, 3);
+        print_table_row(row4, 3);
+
+        printf("\n");
+
+        print_finding("INFO", "Enclave Auditor module not linked",
+                      "Rebuild with VTLZERO_FULL_BUILD defined to "
+                      "enable the enclave auditor. The module performs "
+                      "deep PE analysis of enclave DLLs, scores export "
+                      "risk, matches against 6 vulnerability patterns, "
+                      "hunts for old BYOVE-viable versions, and generates "
+                      "research priority rankings.");
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
  * cmd_assess - Full security posture assessment with scoring
  *
  * Flagship command. Runs the comprehensive security posture
@@ -797,7 +906,7 @@ static int cmd_assess(void)
 #else
     {
         int warnings = 0;
-        int total_phases = 9;
+        int total_phases = 11;
 
         print_header("FULL SECURITY POSTURE ASSESSMENT");
         print_progress("Running comprehensive assessment across all modules");
@@ -840,9 +949,17 @@ static int cmd_assess(void)
                 cmd_trustlet, 9, total_phases) != 0)
             warnings++;
 
+        if (run_timed_module("SSCN Auditor",
+                cmd_sscn_audit, 10, total_phases) != 0)
+            warnings++;
+
+        if (run_timed_module("Enclave Auditor",
+                cmd_enclave_audit, 11, total_phases) != 0)
+            warnings++;
+
         /* Summary (skeleton mode: no scoring engine) */
         print_header("ASSESSMENT SUMMARY");
-        print_status("Modules executed", "9 / 9", STATUS_INFO);
+        print_status("Modules executed", "11 / 11", STATUS_INFO);
         print_status("Scoring engine", "Not linked (skeleton mode)",
                      STATUS_PARTIAL);
         print_status("Assessment result",
@@ -878,10 +995,10 @@ static int cmd_assess(void)
 static int cmd_all(void)
 {
     int warnings = 0;
-    int total_phases = 9;
+    int total_phases = 11;
 
     print_header("SEQUENTIAL MODULE EXECUTION");
-    print_progress("Running all 9 assessment modules");
+    print_progress("Running all 11 assessment modules");
     printf("\n");
 
     /*
@@ -926,13 +1043,21 @@ static int cmd_all(void)
             cmd_trustlet, 9, total_phases) != 0)
         warnings++;
 
+    if (run_timed_module("SSCN Auditor",
+            cmd_sscn_audit, 10, total_phases) != 0)
+        warnings++;
+
+    if (run_timed_module("Enclave Auditor",
+            cmd_enclave_audit, 11, total_phases) != 0)
+        warnings++;
+
     /* Summary */
     print_header("EXECUTION SUMMARY");
     {
         char count_buf[32];
         _snprintf(count_buf, sizeof(count_buf), "%d / %d",
                   total_phases - warnings, total_phases);
-        print_status("Modules executed", "9 / 9", STATUS_INFO);
+        print_status("Modules executed", "11 / 11", STATUS_INFO);
         print_status("Completed cleanly", count_buf,
                      warnings == 0 ? STATUS_SECURE : STATUS_PARTIAL);
     }

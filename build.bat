@@ -6,8 +6,8 @@ REM  VTLZero - Windows VBS Security Assessment Framework
 REM
 REM  Prerequisites:
 REM    - Visual Studio 2019+ or Build Tools with C/C++ workload
-REM    - Run from a "Developer Command Prompt" or after calling
-REM      vcvarsall.bat so that cl.exe is on PATH
+REM    - Windows 10/11 SDK
+REM    - Run from any command prompt (auto-detects toolchain)
 REM
 REM  Usage:
 REM    build.bat              Build full release (default)
@@ -29,21 +29,15 @@ REM Core source files (always compiled)
 set "CORE_SOURCES=%SRCDIR%\main.c %SRCDIR%\output.c %SRCDIR%\sysinfo.c"
 
 REM Module source files (compiled in full build)
-REM   Round 1: vbs_state, credguard, blocklist, hypercall
-REM   Round 2: enclave, downgrade, dataonly, securekernel, trustlet, assess
 set "MODULE_SOURCES=%SRCDIR%\vbs_state.c %SRCDIR%\credguard.c %SRCDIR%\blocklist.c %SRCDIR%\hypercall.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\enclave.c %SRCDIR%\downgrade.c %SRCDIR%\dataonly.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\securekernel.c %SRCDIR%\trustlet.c %SRCDIR%\assess.c"
+set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\sscn_auditor.c %SRCDIR%\enclave_auditor.c"
 
 REM Full set
 set "ALL_SOURCES=%CORE_SOURCES% %MODULE_SOURCES%"
 
 REM Libraries
-REM   Core:   kernel32, advapi32 (registry, process, privilege APIs)
-REM   Crypto: bcrypt, crypt32 (Authenticode hashing, cert parsing)
-REM   NT:     ntdll (NtQuerySystemInformation, native API)
-REM   Device: setupapi (device enumeration for enclave module)
-REM   WMI:    wbemuuid, ole32, oleaut32 (WMI queries in assess/downgrade)
 set "CORE_LIBS=kernel32.lib advapi32.lib"
 set "MODULE_LIBS=bcrypt.lib crypt32.lib ntdll.lib setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib"
 set "ALL_LIBS=%CORE_LIBS% %MODULE_LIBS%"
@@ -69,31 +63,187 @@ set "TARGET=%~1"
 if "%TARGET%"=="" set "TARGET=release"
 
 if /i "%TARGET%"=="clean"   goto :clean
-if /i "%TARGET%"=="release" goto :build_release
-if /i "%TARGET%"=="debug"   goto :build_debug
-if /i "%TARGET%"=="minimal" goto :build_minimal
-if /i "%TARGET%"=="all"     goto :build_all
+if /i "%TARGET%"=="release" goto :pre_build
+if /i "%TARGET%"=="debug"   goto :pre_build
+if /i "%TARGET%"=="minimal" goto :pre_build
+if /i "%TARGET%"=="all"     goto :pre_build
 if /i "%TARGET%"=="help"    goto :usage
 
 echo Error: unknown target "%TARGET%"
 goto :usage
 
 REM ----------------------------------------------------------------
-REM  Verify MSVC toolchain
+REM  Auto-detect MSVC and Windows SDK
 REM ----------------------------------------------------------------
-:check_cl
+:pre_build
+call :setup_environment
+if %ERRORLEVEL% neq 0 exit /b 1
+
+if /i "%TARGET%"=="release" goto :build_release
+if /i "%TARGET%"=="debug"   goto :build_debug
+if /i "%TARGET%"=="minimal" goto :build_minimal
+if /i "%TARGET%"=="all"     goto :build_all
+goto :usage
+
+:setup_environment
+REM Check if cl.exe is already on PATH (running from Developer Command Prompt)
 where cl.exe >nul 2>nul
-if %ERRORLEVEL% neq 0 (
+if %ERRORLEVEL% equ 0 (
+    echo [*] cl.exe found on PATH.
+    goto :check_sdk
+)
+
+echo [*] cl.exe not found, searching for Visual Studio...
+
+REM Try to find vcvarsall.bat automatically
+set "VCVARS_FOUND=0"
+
+REM VS 2026 (v18)
+if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2026 Community
+    call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2026 Professional
+    call "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2026 Enterprise
+    call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+
+REM VS 2022 (v17)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2022 Community
+    call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2022 Professional
+    call "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2022 Enterprise
+    call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+
+REM VS 2019
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Visual Studio 2019 Community
+    call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+
+REM Build Tools (standalone)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Build Tools 2022
+    call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+if "!VCVARS_FOUND!"=="0" if exist "C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" (
+    echo [*] Found Build Tools 2026
+    call "C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
+    set "VCVARS_FOUND=1"
+)
+
+if "!VCVARS_FOUND!"=="0" (
     echo.
-    echo [!] Error: cl.exe not found on PATH.
-    echo     Run this script from a Developer Command Prompt
-    echo     or call vcvarsall.bat first.
-    echo.
-    echo     Example:
-    echo       "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
-    echo       build.bat
+    echo [-] Error: Could not find Visual Studio or Build Tools.
+    echo     Install Visual Studio 2019+ with "Desktop development with C++"
+    echo     or run this script from a Developer Command Prompt.
     exit /b 1
 )
+
+where cl.exe >nul 2>nul
+if %ERRORLEVEL% neq 0 (
+    echo [-] Error: cl.exe still not found after running vcvarsall.bat
+    exit /b 1
+)
+
+:check_sdk
+REM ----------------------------------------------------------------
+REM  Auto-detect Windows SDK and fix missing INCLUDE/LIB paths
+REM
+REM  VS 2026 (v18) has a known issue where vcvarsall.bat sometimes
+REM  does not add the Windows SDK paths to INCLUDE and LIB.
+REM  We detect and fix this automatically.
+REM ----------------------------------------------------------------
+
+REM Check if Windows SDK headers are already in INCLUDE
+echo %INCLUDE% | findstr /i "Windows Kits" >nul 2>nul
+if %ERRORLEVEL% equ 0 (
+    echo [+] Windows SDK paths already configured.
+    exit /b 0
+)
+
+echo [!] Windows SDK not in INCLUDE path, auto-detecting...
+
+REM Find Windows SDK installation
+set "WINSDK_ROOT="
+set "WINSDK_VER="
+
+REM Check standard SDK locations
+if exist "C:\Program Files (x86)\Windows Kits\10\Include" (
+    set "WINSDK_ROOT=C:\Program Files (x86)\Windows Kits\10"
+) else if exist "C:\Program Files\Windows Kits\10\Include" (
+    set "WINSDK_ROOT=C:\Program Files\Windows Kits\10"
+)
+
+if "!WINSDK_ROOT!"=="" (
+    echo.
+    echo [-] Error: Windows SDK not found.
+    echo     Install Windows 10/11 SDK from Visual Studio Installer
+    echo     ^(Individual Components ^> SDKs, libraries, and frameworks^)
+    echo.
+    echo     Or download directly from:
+    echo     https://developer.microsoft.com/en-us/windows/downloads/windows-sdk/
+    echo.
+    exit /b 1
+)
+
+REM Find the latest SDK version
+for /f "tokens=*" %%d in ('dir /b /ad /o-n "!WINSDK_ROOT!\Include" 2^>nul') do (
+    if exist "!WINSDK_ROOT!\Include\%%d\um\windows.h" (
+        set "WINSDK_VER=%%d"
+        goto :sdk_found
+    )
+)
+
+REM If no version folder has windows.h, SDK is incomplete
+echo.
+echo [-] Error: Windows SDK headers not found on disk.
+echo     The SDK may be registered but not fully installed.
+echo.
+echo     Fix: Open Visual Studio Installer ^> Modify ^> Individual Components
+echo     1. UNCHECK "Windows 11 SDK" and click Modify
+echo     2. After it finishes, CHECK it again and click Modify
+echo     3. This forces a reinstall of the SDK files.
+echo.
+echo     SDK root found at: !WINSDK_ROOT!
+echo     But no Include\{version}\um\windows.h was found.
+echo.
+exit /b 1
+
+:sdk_found
+echo [+] Found Windows SDK !WINSDK_VER! at !WINSDK_ROOT!
+
+REM Add SDK include paths
+set "INCLUDE=!INCLUDE!;!WINSDK_ROOT!\Include\!WINSDK_VER!\ucrt"
+set "INCLUDE=!INCLUDE!;!WINSDK_ROOT!\Include\!WINSDK_VER!\um"
+set "INCLUDE=!INCLUDE!;!WINSDK_ROOT!\Include\!WINSDK_VER!\shared"
+set "INCLUDE=!INCLUDE!;!WINSDK_ROOT!\Include\!WINSDK_VER!\winrt"
+set "INCLUDE=!INCLUDE!;!WINSDK_ROOT!\Include\!WINSDK_VER!\cppwinrt"
+
+REM Add SDK library paths
+set "LIB=!LIB!;!WINSDK_ROOT!\Lib\!WINSDK_VER!\ucrt\x64"
+set "LIB=!LIB!;!WINSDK_ROOT!\Lib\!WINSDK_VER!\um\x64"
+
+echo [+] SDK include and library paths added to environment.
 exit /b 0
 
 REM ----------------------------------------------------------------
@@ -113,16 +263,13 @@ REM ----------------------------------------------------------------
 REM  Release build (full, all modules)
 REM ----------------------------------------------------------------
 :build_release
-call :check_cl
-if %ERRORLEVEL% neq 0 exit /b 1
-
 echo.
 echo ============================================================
 echo  Building %PROJECT% v%VERSION% [Release]
 echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
-echo           trustlet, assess
-echo  Source files: 13 (.c)
+echo           trustlet, assess, sscn_audit, enclave_audit
+echo  Source files: 15 (.c)
 echo ============================================================
 echo.
 
@@ -151,16 +298,13 @@ REM ----------------------------------------------------------------
 REM  Debug build (full, all modules)
 REM ----------------------------------------------------------------
 :build_debug
-call :check_cl
-if %ERRORLEVEL% neq 0 exit /b 1
-
 echo.
 echo ============================================================
 echo  Building %PROJECT% v%VERSION% [Debug]
 echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
-echo           trustlet, assess
-echo  Source files: 13 (.c)
+echo           trustlet, assess, sscn_audit, enclave_audit
+echo  Source files: 15 (.c)
 echo ============================================================
 echo.
 
@@ -191,9 +335,6 @@ REM ----------------------------------------------------------------
 REM  Minimal build (CLI infrastructure only, no modules)
 REM ----------------------------------------------------------------
 :build_minimal
-call :check_cl
-if %ERRORLEVEL% neq 0 exit /b 1
-
 echo.
 echo ============================================================
 echo  Building %PROJECT% v%VERSION% [Minimal]
@@ -259,11 +400,12 @@ echo   all       Build release, debug, and minimal
 echo   clean     Remove build artifacts
 echo   help      Show this message
 echo.
-echo Source files (13 total):
+echo Source files (15 total):
 echo   Core:    main.c output.c sysinfo.c
 echo   Round 1: vbs_state.c credguard.c blocklist.c hypercall.c
 echo   Round 2: enclave.c downgrade.c dataonly.c securekernel.c
 echo            trustlet.c assess.c
+echo   Round 3: sscn_auditor.c enclave_auditor.c
 echo.
 echo Libraries:
 echo   Core:    kernel32.lib advapi32.lib
@@ -271,6 +413,11 @@ echo   Crypto:  bcrypt.lib crypt32.lib
 echo   NT:      ntdll.lib
 echo   Device:  setupapi.lib
 echo   WMI:     wbemuuid.lib ole32.lib oleaut32.lib
+echo.
+echo Environment:
+echo   The build script auto-detects Visual Studio (2019/2022/2026)
+echo   and Windows SDK. You can run it from any command prompt.
+echo   If auto-detection fails, run from a Developer Command Prompt.
 echo.
 echo Quick compile (minimal, no build script):
 echo   cl /W4 /O2 /Fe:VTLZero.exe src\main.c src\output.c src\sysinfo.c ^
@@ -282,6 +429,7 @@ echo      src\main.c src\output.c src\sysinfo.c ^
 echo      src\vbs_state.c src\credguard.c src\blocklist.c src\hypercall.c ^
 echo      src\enclave.c src\downgrade.c src\dataonly.c ^
 echo      src\securekernel.c src\trustlet.c src\assess.c ^
+echo      src\sscn_auditor.c src\enclave_auditor.c ^
 echo      /link advapi32.lib bcrypt.lib crypt32.lib ntdll.lib ^
 echo            setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib
 echo.
