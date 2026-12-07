@@ -17,6 +17,8 @@
  *   VTLZero.exe trustlet     IUM trustlet enumeration and analysis
  *   VTLZero.exe sscn_audit   SSCN vulnerability pattern auditor
  *   VTLZero.exe enclave_audit Deep enclave DLL vulnerability auditor
+ *   VTLZero.exe clfs_audit   CLFS log file zero-day pattern scanner
+ *   VTLZero.exe patchdiff    Patch Tuesday binary diffing pipeline
  *   VTLZero.exe assess       Full security posture assessment (flagship)
  *   VTLZero.exe all          Run every module sequentially
  *   VTLZero.exe --help       Show help
@@ -31,8 +33,10 @@
  *        vbs_state.c credguard.c blocklist.c hypercall.c
  *        enclave.c downgrade.c dataonly.c securekernel.c
  *        trustlet.c assess.c sscn_auditor.c enclave_auditor.c
+ *        clfs_parser.c clfs_auditor.c patchdiff.c
  *        /link advapi32.lib bcrypt.lib crypt32.lib ntdll.lib
  *              setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib
+ *              version.lib psapi.lib shell32.lib shlwapi.lib
  */
 
 #include <windows.h>
@@ -115,8 +119,7 @@ static int run_timed_module(const char *label, module_fn fn,
     int result;
     char phase_buf[128];
 
-    _snprintf(phase_buf, sizeof(phase_buf),
-              "Phase %d/%d: %s", phase, total, label);
+    SAFE_SNPRINTF(phase_buf, "Phase %d/%d: %s", phase, total, label);
     print_progress(phase_buf);
 
     QueryPerformanceFrequency(&freq);
@@ -130,8 +133,8 @@ static int run_timed_module(const char *label, module_fn fn,
 
     if (!g_json_mode) {
         char time_buf[128];
-        _snprintf(time_buf, sizeof(time_buf), "%s (%.1f ms)",
-                  result == 0 ? "Done" : "Done with warnings", ms);
+        SAFE_SNPRINTF(time_buf, "%s (%.1f ms)",
+                      result == 0 ? "Done" : "Done with warnings", ms);
         print_status(label, time_buf,
                      result == 0 ? STATUS_SECURE : STATUS_PARTIAL);
     }
@@ -375,7 +378,7 @@ int main(int argc, char *argv[])
         printf("\n");
         {
             char time_buf[64];
-            _snprintf(time_buf, sizeof(time_buf), "%.1f ms", elapsed_ms);
+            SAFE_SNPRINTF(time_buf, "%.1f ms", elapsed_ms);
             if (result == 0) {
                 print_status("Status", "Completed successfully", STATUS_SECURE);
             } else {
@@ -1007,12 +1010,14 @@ static int cmd_clfs_audit(void)
 static int cmd_assess(void)
 {
 #ifdef VTLZERO_FULL_BUILD
-    vtlzero_assess_full();
-    return 0;
+    {
+        int score = vtlzero_assess_full();
+        return (score < 0) ? 1 : 0;
+    }
 #else
     {
         int warnings = 0;
-        int total_phases = 12;
+        int total_phases = 13;
 
         print_header("FULL SECURITY POSTURE ASSESSMENT");
         print_progress("Running comprehensive assessment across all modules");
@@ -1067,9 +1072,13 @@ static int cmd_assess(void)
                 cmd_clfs_audit, 12, total_phases) != 0)
             warnings++;
 
+        if (run_timed_module("Patch Diffing",
+                cmd_patchdiff, 13, total_phases) != 0)
+            warnings++;
+
         /* Summary (skeleton mode: no scoring engine) */
         print_header("ASSESSMENT SUMMARY");
-        print_status("Modules executed", "12 / 12", STATUS_INFO);
+        print_status("Modules executed", "13 / 13", STATUS_INFO);
         print_status("Scoring engine", "Not linked (skeleton mode)",
                      STATUS_PARTIAL);
         print_status("Assessment result",
@@ -1105,10 +1114,10 @@ static int cmd_assess(void)
 static int cmd_all(void)
 {
     int warnings = 0;
-    int total_phases = 12;
+    int total_phases = 13;
 
     print_header("SEQUENTIAL MODULE EXECUTION");
-    print_progress("Running all 12 assessment modules");
+    print_progress("Running all 13 assessment modules");
     printf("\n");
 
     /*
@@ -1165,20 +1174,24 @@ static int cmd_all(void)
             cmd_clfs_audit, 12, total_phases) != 0)
         warnings++;
 
+    if (run_timed_module("Patch Diffing",
+            cmd_patchdiff, 13, total_phases) != 0)
+        warnings++;
+
     /* Summary */
     print_header("EXECUTION SUMMARY");
     {
         char count_buf[32];
-        _snprintf(count_buf, sizeof(count_buf), "%d / %d",
-                  total_phases - warnings, total_phases);
-        print_status("Modules executed", "12 / 12", STATUS_INFO);
+        SAFE_SNPRINTF(count_buf, "%d / %d",
+                      total_phases - warnings, total_phases);
+        print_status("Modules executed", "13 / 13", STATUS_INFO);
         print_status("Completed cleanly", count_buf,
                      warnings == 0 ? STATUS_SECURE : STATUS_PARTIAL);
     }
 
     if (warnings > 0) {
         char warn_buf[32];
-        _snprintf(warn_buf, sizeof(warn_buf), "%d module(s)", warnings);
+        SAFE_SNPRINTF(warn_buf, "%d module(s)", warnings);
         print_status("Warnings from", warn_buf, STATUS_PARTIAL);
     }
 

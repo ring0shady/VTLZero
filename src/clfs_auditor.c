@@ -164,8 +164,8 @@ static BOOL ca_check_clfs_driver_loaded(void);
 static BOOL ca_get_clfs_version(char *buf, size_t buf_len);
 static void ca_scan_directory_for_blf(const WCHAR *dir_path, int depth);
 static void ca_scan_directory_recursive(const WCHAR *dir_path, int depth);
-static BOOL ca_parse_blf_header(const WCHAR *path, CLFS_LOG_BLOCK_HEADER *hdr,
-                                CLFS_BASE_RECORD_HEADER *base_rec,
+static BOOL ca_parse_blf_header(const WCHAR *path, CA_LOG_BLOCK_HEADER *hdr,
+                                CA_BASE_RECORD_HEADER *base_rec,
                                 BYTE *raw_buf, DWORD buf_size,
                                 DWORD *bytes_read_out);
 static BOOL ca_check_file_writable(const WCHAR *path);
@@ -1075,8 +1075,8 @@ static void ca_scan_directory_recursive(const WCHAR *dir_path, int depth)
  * Uses CreateFile/ReadFile (raw I/O), NOT the CLFS API.
  */
 static BOOL ca_parse_blf_header(const WCHAR *path,
-                                CLFS_LOG_BLOCK_HEADER *hdr,
-                                CLFS_BASE_RECORD_HEADER *base_rec,
+                                CA_LOG_BLOCK_HEADER *hdr,
+                                CA_BASE_RECORD_HEADER *base_rec,
                                 BYTE *raw_buf, DWORD buf_size,
                                 DWORD *bytes_read_out)
 {
@@ -1095,14 +1095,14 @@ static BOOL ca_parse_blf_header(const WCHAR *path,
     ok = ReadFile(hFile, raw_buf, buf_size, &bytes_read, NULL);
     CloseHandle(hFile);
 
-    if (!ok || bytes_read < sizeof(CLFS_LOG_BLOCK_HEADER)) {
+    if (!ok || bytes_read < sizeof(CA_LOG_BLOCK_HEADER)) {
         return FALSE;
     }
 
     *bytes_read_out = bytes_read;
 
     /* Copy the block header */
-    memcpy(hdr, raw_buf, sizeof(CLFS_LOG_BLOCK_HEADER));
+    memcpy(hdr, raw_buf, sizeof(CA_LOG_BLOCK_HEADER));
 
     /* Validate magic signature */
     if (hdr->Signature != CLFS_LOG_BLOCK_SIGNATURE) {
@@ -1110,11 +1110,11 @@ static BOOL ca_parse_blf_header(const WCHAR *path,
     }
 
     /* Copy base record header if enough data was read */
-    if (bytes_read >= sizeof(CLFS_LOG_BLOCK_HEADER) +
-                      sizeof(CLFS_BASE_RECORD_HEADER)) {
+    if (bytes_read >= sizeof(CA_LOG_BLOCK_HEADER) +
+                      sizeof(CA_BASE_RECORD_HEADER)) {
         memcpy(base_rec,
-               raw_buf + sizeof(CLFS_LOG_BLOCK_HEADER),
-               sizeof(CLFS_BASE_RECORD_HEADER));
+               raw_buf + sizeof(CA_LOG_BLOCK_HEADER),
+               sizeof(CA_BASE_RECORD_HEADER));
     } else {
         memset(base_rec, 0, sizeof(*base_rec));
     }
@@ -1374,7 +1374,7 @@ static void ca_phase1_enumeration(void)
  *
  *  PHASE 2: BLF FILE FORMAT PARSER
  *
- *  - Parse CLFS_LOG_BLOCK_HEADER (magic, version, block size)
+ *  - Parse CA_LOG_BLOCK_HEADER (magic, version, block size)
  *  - Parse base record (container/client counts, offsets)
  *  - Validate internal consistency
  *
@@ -1385,8 +1385,8 @@ static void ca_phase2_blf_parser(void)
     int   i;
     BYTE *raw_buf = NULL;
     DWORD bytes_read;
-    CLFS_LOG_BLOCK_HEADER  hdr;
-    CLFS_BASE_RECORD_HEADER base_rec;
+    CA_LOG_BLOCK_HEADER  hdr;
+    CA_BASE_RECORD_HEADER base_rec;
     int   parse_ok_count = 0;
     int   parse_fail_count = 0;
     int   consistency_warn_count = 0;
@@ -1460,8 +1460,8 @@ static void ca_phase2_blf_parser(void)
                             hdr.Checksum, hdr.Flags);
 
             /* Report base record header */
-            if (bytes_read >= sizeof(CLFS_LOG_BLOCK_HEADER) +
-                              sizeof(CLFS_BASE_RECORD_HEADER)) {
+            if (bytes_read >= sizeof(CA_LOG_BLOCK_HEADER) +
+                              sizeof(CA_BASE_RECORD_HEADER)) {
                 CA_PRINT_DETAIL("Base Record:");
                 CA_PRINT_DETAIL("  Containers: %lu  |  Clients: %lu",
                                 (unsigned long)base_rec.ContainerCount,
@@ -1627,7 +1627,7 @@ static void ca_phase2_blf_parser(void)
                     has_consistency_issues = TRUE;
                     info->vuln_pattern_flags |= CA_PATTERN_OFFSET_VALIDATION;
                 }
-                if (hdr.RecordOffsets[r] < sizeof(CLFS_LOG_BLOCK_HEADER) &&
+                if (hdr.RecordOffsets[r] < sizeof(CA_LOG_BLOCK_HEADER) &&
                     hdr.RecordOffsets[r] != 0) {
                     if (i < 20) {
                         CA_PRINT_BAD("  RecordOffset[%d] = 0x%08X points "
@@ -1687,8 +1687,8 @@ static void ca_phase3_vuln_patterns(void)
     int   i, p;
     BYTE *raw_buf = NULL;
     DWORD bytes_read;
-    CLFS_LOG_BLOCK_HEADER  hdr;
-    CLFS_BASE_RECORD_HEADER base_rec;
+    CA_LOG_BLOCK_HEADER  hdr;
+    CA_BASE_RECORD_HEADER base_rec;
     int   total_hits = 0;
     int   pattern_counts[CA_VULN_PATTERN_COUNT];
 
@@ -1842,7 +1842,7 @@ static void ca_phase3_vuln_patterns(void)
                     if (off == 0) continue;
 
                     if (off >= bytes_read ||
-                        off < sizeof(CLFS_LOG_BLOCK_HEADER)) {
+                        off < sizeof(CA_LOG_BLOCK_HEADER)) {
                         info->vuln_pattern_flags |= CA_PATTERN_OFFSET_VALIDATION;
                         has_hits = TRUE;
                         break;
@@ -1990,9 +1990,9 @@ static void ca_phase3_vuln_patterns(void)
             }
 
             /* Check for a second metadata block within the file */
-            if (bytes_read > 0x1000 + sizeof(CLFS_LOG_BLOCK_HEADER)) {
-                CLFS_LOG_BLOCK_HEADER *block2 =
-                    (CLFS_LOG_BLOCK_HEADER *)(raw_buf + 0x1000);
+            if (bytes_read > 0x1000 + sizeof(CA_LOG_BLOCK_HEADER)) {
+                CA_LOG_BLOCK_HEADER *block2 =
+                    (CA_LOG_BLOCK_HEADER *)(raw_buf + 0x1000);
 
                 /* If second block exists but has wrong magic, may indicate
                  * block boundary confusion */

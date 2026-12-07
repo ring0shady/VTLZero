@@ -55,7 +55,7 @@ static void enable_vt_processing(void)
  * Output formatting helpers
  * ================================================================ */
 
-static void print_banner(void)
+static void vbs_print_banner(void)
 {
     printf("\n");
     printf(CLR_CYAN
@@ -865,7 +865,8 @@ static void check_vuln_driver_blocklist(void)
         DWORD attr;
 
         if (GetWindowsDirectoryA(siPolicy, MAX_PATH)) {
-            strcat(siPolicy, "\\System32\\CodeIntegrity\\driversipolicy.p7b");
+            strncat(siPolicy, "\\System32\\CodeIntegrity\\driversipolicy.p7b",
+                    MAX_PATH - strlen(siPolicy) - 1);
             attr = GetFileAttributesA(siPolicy);
             if (attr != INVALID_FILE_ATTRIBUTES) {
                 print_status_info("Blocklist File", "driversipolicy.p7b present in CodeIntegrity");
@@ -907,7 +908,8 @@ static void check_device_guard(void)
 
     /* Check for SIPolicy.p7b (the enforced WDAC policy) */
     if (GetWindowsDirectoryA(siPolicy, MAX_PATH)) {
-        strcat(siPolicy, "\\System32\\CodeIntegrity\\SIPolicy.p7b");
+        strncat(siPolicy, "\\System32\\CodeIntegrity\\SIPolicy.p7b",
+                MAX_PATH - strlen(siPolicy) - 1);
         attr = GetFileAttributesA(siPolicy);
         if (attr != INVALID_FILE_ATTRIBUTES) {
             print_status_enabled("SIPolicy.p7b", "Active WDAC code integrity policy on disk");
@@ -921,8 +923,8 @@ static void check_device_guard(void)
     /* Check for multiple policies (Windows 10 1903+) */
     if (GetWindowsDirectoryA(siPolicy, MAX_PATH)) {
         char ciPoliciesDir[MAX_PATH];
-        strcpy(ciPoliciesDir, siPolicy);
-        strcat(ciPoliciesDir, "\\System32\\CodeIntegrity\\CIPolicies\\Active");
+        _snprintf(ciPoliciesDir, MAX_PATH - 1, "%s\\System32\\CodeIntegrity\\CIPolicies\\Active", siPolicy);
+        ciPoliciesDir[MAX_PATH - 1] = '\0';
         attr = GetFileAttributesA(ciPoliciesDir);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
             WIN32_FIND_DATAA fd;
@@ -930,8 +932,8 @@ static void check_device_guard(void)
             int              nPolicies = 0;
             char             searchPath[MAX_PATH];
 
-            strcpy(searchPath, ciPoliciesDir);
-            strcat(searchPath, "\\*.cip");
+            _snprintf(searchPath, MAX_PATH - 1, "%s\\*.cip", ciPoliciesDir);
+            searchPath[MAX_PATH - 1] = '\0';
             hFind = FindFirstFileA(searchPath, &fd);
             if (hFind != INVALID_HANDLE_VALUE) {
                 do {
@@ -1138,7 +1140,7 @@ void vtlzero_enumerate(void)
 {
     enable_vt_processing();
 
-    print_banner();
+    vbs_print_banner();
 
     if (!load_ntapi()) {
         printf(CLR_RED "  [!] FATAL: Could not load ntdll.dll exports" CLR_RESET "\n");

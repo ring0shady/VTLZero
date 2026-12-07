@@ -21,7 +21,7 @@ REM ================================================================
 setlocal enabledelayedexpansion
 
 set "PROJECT=VTLZero"
-set "VERSION=2.0.0"
+set "VERSION=3.0.0"
 set "OUTDIR=build"
 set "SRCDIR=src"
 
@@ -41,7 +41,7 @@ set "ALL_SOURCES=%CORE_SOURCES% %MODULE_SOURCES%"
 
 REM Libraries
 set "CORE_LIBS=kernel32.lib advapi32.lib"
-set "MODULE_LIBS=bcrypt.lib crypt32.lib ntdll.lib setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib version.lib psapi.lib"
+set "MODULE_LIBS=bcrypt.lib crypt32.lib ntdll.lib setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib version.lib psapi.lib shell32.lib shlwapi.lib"
 set "ALL_LIBS=%CORE_LIBS% %MODULE_LIBS%"
 
 REM Common compiler flags
@@ -297,8 +297,9 @@ echo ============================================================
 echo  Building %PROJECT% v%VERSION% [Release]
 echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
-echo           trustlet, assess, sscn_audit, enclave_audit
-echo  Source files: 15 (.c)
+echo           trustlet, assess, sscn_audit, enclave_audit,
+echo           clfs_parser, clfs_auditor, patchdiff
+echo  Source files: 18 (.c)
 echo ============================================================
 echo.
 
@@ -332,8 +333,9 @@ echo ============================================================
 echo  Building %PROJECT% v%VERSION% [Debug]
 echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
-echo           trustlet, assess, sscn_audit, enclave_audit
-echo  Source files: 15 (.c)
+echo           trustlet, assess, sscn_audit, enclave_audit,
+echo           clfs_parser, clfs_auditor, patchdiff
+echo  Source files: 18 (.c)
 echo ============================================================
 echo.
 
@@ -429,12 +431,13 @@ echo   all       Build release, debug, and minimal
 echo   clean     Remove build artifacts
 echo   help      Show this message
 echo.
-echo Source files (15 total):
+echo Source files (18 total):
 echo   Core:    main.c output.c sysinfo.c
 echo   Round 1: vbs_state.c credguard.c blocklist.c hypercall.c
 echo   Round 2: enclave.c downgrade.c dataonly.c securekernel.c
 echo            trustlet.c assess.c
 echo   Round 3: sscn_auditor.c enclave_auditor.c
+echo   Round 4: clfs_parser.c clfs_auditor.c patchdiff.c
 echo.
 echo Libraries:
 echo   Core:    kernel32.lib advapi32.lib
@@ -442,6 +445,8 @@ echo   Crypto:  bcrypt.lib crypt32.lib
 echo   NT:      ntdll.lib
 echo   Device:  setupapi.lib
 echo   WMI:     wbemuuid.lib ole32.lib oleaut32.lib
+echo   Shell:   shell32.lib shlwapi.lib
+echo   Info:    version.lib psapi.lib
 echo.
 echo Environment:
 echo   The build script auto-detects Visual Studio (2019/2022/2026)
@@ -459,8 +464,10 @@ echo      src\vbs_state.c src\credguard.c src\blocklist.c src\hypercall.c ^
 echo      src\enclave.c src\downgrade.c src\dataonly.c ^
 echo      src\securekernel.c src\trustlet.c src\assess.c ^
 echo      src\sscn_auditor.c src\enclave_auditor.c ^
+echo      src\clfs_parser.c src\clfs_auditor.c src\patchdiff.c ^
 echo      /link advapi32.lib bcrypt.lib crypt32.lib ntdll.lib ^
-echo            setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib
+echo            setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib ^
+echo            version.lib psapi.lib shell32.lib shlwapi.lib
 echo.
 goto :done
 

@@ -18,7 +18,7 @@ extern "C" {
 /* ----------------------------------------------------------------
  * Version and branding
  * ---------------------------------------------------------------- */
-#define VTLZERO_VERSION   "1.0.0"
+#define VTLZERO_VERSION   "3.0.0"
 #define VTLZERO_COPYRIGHT "Copyright (c) 2024-2026 VTLZero Project"
 #define VTLZERO_TAGLINE   "VTLZero v" VTLZERO_VERSION " | VBS Security Assessment Framework"
 
@@ -29,6 +29,18 @@ extern "C" {
 #define STATUS_VULNERABLE  1   /* Red    [-]  vulnerable / disabled  */
 #define STATUS_PARTIAL     2   /* Yellow [!]  partial / degraded     */
 #define STATUS_INFO        3   /* Blue   [*]  informational          */
+
+/* ----------------------------------------------------------------
+ * Safe string formatting
+ *
+ * MSVC's _snprintf does NOT null-terminate on truncation.
+ * Use SAFE_SNPRINTF everywhere instead to guarantee termination.
+ * ---------------------------------------------------------------- */
+#define SAFE_SNPRINTF(buf, fmt, ...) \
+    do { \
+        _snprintf((buf), sizeof(buf) - 1, (fmt), ##__VA_ARGS__); \
+        (buf)[sizeof(buf) - 1] = '\0'; \
+    } while (0)
 
 /* ----------------------------------------------------------------
  * Global output mode flags

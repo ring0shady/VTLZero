@@ -90,19 +90,31 @@ extern "C" {
 #define CLFS_METADATA_BLOCK_BASE        1
 #define CLFS_METADATA_BLOCK_TRUNCATE    2
 
-/* Maximum values for sanity checking */
+/* Maximum values for sanity checking (CA_ prefix to avoid clfs_parser.h collision) */
+#ifndef CLFS_MAX_CONTAINERS
 #define CLFS_MAX_CONTAINERS             1024
+#endif
+#ifndef CLFS_MAX_CLIENTS
 #define CLFS_MAX_CLIENTS                128
+#endif
+#ifndef CLFS_MAX_BLOCK_SIZE
 #define CLFS_MAX_BLOCK_SIZE             (64 * 1024 * 1024)  /* 64 MB */
+#endif
+#ifndef CLFS_MIN_BLOCK_SIZE
 #define CLFS_MIN_BLOCK_SIZE             512
+#endif
 
 /*
- * CLFS_LOG_BLOCK_HEADER
+ * CA_LOG_BLOCK_HEADER (auditor's simplified view)
  *
  * Header at the start of every metadata block in a .blf file.
  * The signature 0x19930520 identifies a valid CLFS block.
+ *
+ * NOTE: clfs_parser.h defines CLFS_LOG_BLOCK_HEADER with a detailed
+ * packed layout for binary parsing. This is a separate simplified
+ * struct used only by the auditor for quick field access.
  */
-typedef struct _CLFS_LOG_BLOCK_HEADER {
+typedef struct _CA_LOG_BLOCK_HEADER {
     ULONG   MajorVersion;       /* Log format major version            */
     ULONG   MinorVersion;       /* Log format minor version            */
     ULONG   Signature;          /* Must be 0x19930520                  */
@@ -114,15 +126,15 @@ typedef struct _CLFS_LOG_BLOCK_HEADER {
     ULONG   Flags;              /* Block flags                         */
     ULONG   UndoNext;           /* Undo-next LSN offset                */
     ULONG   RecordOffsets[16];  /* Offsets to records within the block  */
-} CLFS_LOG_BLOCK_HEADER;
+} CA_LOG_BLOCK_HEADER;
 
 /*
- * CLFS_BASE_RECORD_HEADER
+ * CA_BASE_RECORD_HEADER (auditor's simplified view)
  *
  * Located after the block header in the base metadata block.
  * Contains counts and offsets for container and client context arrays.
  */
-typedef struct _CLFS_BASE_RECORD_HEADER {
+typedef struct _CA_BASE_RECORD_HEADER {
     ULONGLONG   HdrLsn;                /* Header LSN                   */
     ULONGLONG   HdrSize;               /* Size of this header          */
     ULONG       ContainerCount;        /* Number of containers         */
@@ -134,7 +146,7 @@ typedef struct _CLFS_BASE_RECORD_HEADER {
     ULONG       ContainerSymbolOffset; /* Container name table offset  */
     ULONG       ContainerSymbolSize;   /* Container name table size    */
     ULONG       Reserved[4];           /* Reserved / padding           */
-} CLFS_BASE_RECORD_HEADER;
+} CA_BASE_RECORD_HEADER;
 
 /* ================================================================
  * BLF File Information Structure
