@@ -18,6 +18,7 @@
  *   VTLZero.exe sscn_audit   SSCN vulnerability pattern auditor
  *   VTLZero.exe enclave_audit Deep enclave DLL vulnerability auditor
  *   VTLZero.exe clfs_audit   CLFS log file zero-day pattern scanner
+ *   VTLZero.exe clfs_fuzz    CLFS BLF mutational fuzzer
  *   VTLZero.exe patchdiff    Patch Tuesday binary diffing pipeline
  *   VTLZero.exe assess       Full security posture assessment (flagship)
  *   VTLZero.exe all          Run every module sequentially
@@ -65,6 +66,7 @@
 #include "sscn_auditor.h"
 #include "enclave_auditor.h"
 #include "clfs_auditor.h"
+#include "clfs_fuzz.h"
 #include "patchdiff.h"
 #endif
 
@@ -96,6 +98,7 @@ static int cmd_trustlet(void);
 static int cmd_sscn_audit(void);
 static int cmd_enclave_audit(void);
 static int cmd_clfs_audit(void);
+static int cmd_clfs_fuzz(void);
 static int cmd_patchdiff(void);
 
 /* Meta-commands */
@@ -171,6 +174,7 @@ static void print_usage(void)
     printf("  sscn_audit     SSCN vulnerability pattern auditor\n");
     printf("  enclave_audit  Deep enclave DLL vulnerability auditor\n");
     printf("  clfs_audit     CLFS log file zero-day pattern scanner\n");
+    printf("  clfs_fuzz      CLFS BLF mutational fuzzer (10 strategies)\n");
     printf("  patchdiff      Patch Tuesday binary diffing pipeline\n");
     printf("\n");
 
@@ -230,6 +234,7 @@ static const Command s_commands[] = {
     { "sscn_audit",    cmd_sscn_audit,    "SSCN vulnerability pattern auditor"     },
     { "enclave_audit", cmd_enclave_audit, "Deep enclave DLL vulnerability auditor" },
     { "clfs_audit",    cmd_clfs_audit,    "CLFS log file zero-day pattern scanner" },
+    { "clfs_fuzz",     cmd_clfs_fuzz,     "CLFS BLF mutational fuzzer"            },
     { "patchdiff",     cmd_patchdiff,     "Patch Tuesday binary diffing pipeline"  },
 
     /* Assessment */
@@ -990,6 +995,50 @@ static int cmd_clfs_audit(void)
                       "and checks for 7 known vulnerability patterns "
                       "from the most productive Windows kernel zero-day "
                       "source (7+ in-the-wild exploits 2022-2026).");
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
+ * cmd_clfs_fuzz - CLFS BLF mutational fuzzer
+ *
+ * Structure-aware fuzzer for CLFS .BLF files. Generates mutated BLFs
+ * targeting 10 vulnerability patterns from real CVEs (2022-2026),
+ * then optionally tests them against the Windows CLFS API.
+ * ---------------------------------------------------------------- */
+static int cmd_clfs_fuzz(void)
+{
+#ifdef VTLZERO_FULL_BUILD
+    vtlzero_clfs_fuzz(g_argc, g_argv);
+    return 0;
+#else
+    {
+        const char *tbl_cols[] = { "Strategy", "CVE Class", "Status" };
+        const char *row1[]     = { "Offset OOB",       "CVE-2022-24521", "Pending" };
+        const char *row2[]     = { "Context Overlap",   "CVE-2022-24521", "Pending" };
+        const char *row3[]     = { "Count Mismatch",    "CVE-2023-28252", "Pending" };
+        const char *row4[]     = { "Multi-Field Combo", "CVE-2025-29824", "Pending" };
+
+        print_header("CLFS BLF MUTATIONAL FUZZER");
+
+        print_status("Module", "clfs_fuzz (10 mutation strategies)", STATUS_INFO);
+        print_status("Implementation", "Skeleton ready", STATUS_PARTIAL);
+
+        print_table_header(tbl_cols, 3);
+        print_table_row(row1, 3);
+        print_table_row(row2, 3);
+        print_table_row(row3, 3);
+        print_table_row(row4, 3);
+
+        printf("\n");
+
+        print_finding("INFO", "CLFS Fuzzer module not linked",
+                      "Rebuild with VTLZERO_FULL_BUILD defined to "
+                      "enable the CLFS mutational fuzzer. 10 strategies "
+                      "targeting real CVE root causes, synthetic BLF "
+                      "generation, CLFS API testing with SEH crash "
+                      "catching, crash dedup, and campaign management.");
     }
     return 0;
 #endif

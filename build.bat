@@ -34,7 +34,7 @@ set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\enclave.c %SRCDIR%\downgrade.c %SR
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\securekernel.c %SRCDIR%\trustlet.c %SRCDIR%\assess.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\sscn_auditor.c %SRCDIR%\enclave_auditor.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\clfs_parser.c %SRCDIR%\clfs_auditor.c"
-set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\patchdiff.c"
+set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\clfs_fuzz.c %SRCDIR%\patchdiff.c"
 
 REM Full set
 set "ALL_SOURCES=%CORE_SOURCES% %MODULE_SOURCES%"
@@ -299,7 +299,7 @@ echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
 echo           trustlet, assess, sscn_audit, enclave_audit,
 echo           clfs_parser, clfs_auditor, patchdiff
-echo  Source files: 18 (.c)
+echo  Source files: 19 (.c)
 echo ============================================================
 echo.
 
@@ -335,7 +335,7 @@ echo  Modules: enum, probe, hypercall, blocklist, credguard,
 echo           enclave, downgrade, dataonly, securekernel,
 echo           trustlet, assess, sscn_audit, enclave_audit,
 echo           clfs_parser, clfs_auditor, patchdiff
-echo  Source files: 18 (.c)
+echo  Source files: 19 (.c)
 echo ============================================================
 echo.
 
@@ -431,13 +431,13 @@ echo   all       Build release, debug, and minimal
 echo   clean     Remove build artifacts
 echo   help      Show this message
 echo.
-echo Source files (18 total):
+echo Source files (19 total):
 echo   Core:    main.c output.c sysinfo.c
 echo   Round 1: vbs_state.c credguard.c blocklist.c hypercall.c
 echo   Round 2: enclave.c downgrade.c dataonly.c securekernel.c
 echo            trustlet.c assess.c
 echo   Round 3: sscn_auditor.c enclave_auditor.c
-echo   Round 4: clfs_parser.c clfs_auditor.c patchdiff.c
+echo   Round 4: clfs_parser.c clfs_auditor.c clfs_fuzz.c patchdiff.c
 echo.
 echo Libraries:
 echo   Core:    kernel32.lib advapi32.lib
