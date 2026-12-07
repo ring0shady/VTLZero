@@ -33,13 +33,14 @@ set "MODULE_SOURCES=%SRCDIR%\vbs_state.c %SRCDIR%\credguard.c %SRCDIR%\blocklist
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\enclave.c %SRCDIR%\downgrade.c %SRCDIR%\dataonly.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\securekernel.c %SRCDIR%\trustlet.c %SRCDIR%\assess.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\sscn_auditor.c %SRCDIR%\enclave_auditor.c"
+set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\clfs_parser.c %SRCDIR%\clfs_auditor.c"
 
 REM Full set
 set "ALL_SOURCES=%CORE_SOURCES% %MODULE_SOURCES%"
 
 REM Libraries
 set "CORE_LIBS=kernel32.lib advapi32.lib"
-set "MODULE_LIBS=bcrypt.lib crypt32.lib ntdll.lib setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib"
+set "MODULE_LIBS=bcrypt.lib crypt32.lib ntdll.lib setupapi.lib wbemuuid.lib ole32.lib oleaut32.lib version.lib psapi.lib"
 set "ALL_LIBS=%CORE_LIBS% %MODULE_LIBS%"
 
 REM Common compiler flags

@@ -60,6 +60,7 @@
 #include "assess.h"
 #include "sscn_auditor.h"
 #include "enclave_auditor.h"
+#include "clfs_auditor.h"
 #endif
 
 /* ----------------------------------------------------------------
@@ -85,6 +86,7 @@ static int cmd_trustlet(void);
 /* Zero-day hunting modules (Round 3) */
 static int cmd_sscn_audit(void);
 static int cmd_enclave_audit(void);
+static int cmd_clfs_audit(void);
 
 /* Meta-commands */
 static int cmd_assess(void);
@@ -159,6 +161,7 @@ static void print_usage(void)
     printf("Zero-Day Hunting:\n");
     printf("  sscn_audit     SSCN vulnerability pattern auditor\n");
     printf("  enclave_audit  Deep enclave DLL vulnerability auditor\n");
+    printf("  clfs_audit     CLFS log file zero-day pattern scanner\n");
     printf("\n");
 
     printf("Assessment Commands:\n");
@@ -216,6 +219,7 @@ static const Command s_commands[] = {
     /* Zero-day hunting */
     { "sscn_audit",    cmd_sscn_audit,    "SSCN vulnerability pattern auditor"     },
     { "enclave_audit", cmd_enclave_audit, "Deep enclave DLL vulnerability auditor" },
+    { "clfs_audit",    cmd_clfs_audit,    "CLFS log file zero-day pattern scanner" },
 
     /* Assessment */
     { "assess",       cmd_assess,       "Full security posture assessment"          },
@@ -887,6 +891,52 @@ static int cmd_enclave_audit(void)
 }
 
 /* ----------------------------------------------------------------
+ * cmd_clfs_audit - CLFS log file zero-day pattern scanner
+ *
+ * Scans the system for CLFS .blf log files, parses their binary
+ * format, and checks for the 7 known vulnerability patterns from
+ * CVE-2022-24521 through CVE-2025-29824. CLFS has been the most
+ * productive Windows kernel zero-day source (7+ in-the-wild).
+ * ---------------------------------------------------------------- */
+static int cmd_clfs_audit(void)
+{
+#ifdef VTLZERO_FULL_BUILD
+    vtlzero_clfs_audit();
+    return 0;
+#else
+    {
+        const char *tbl_cols[] = { "Analysis", "Target", "Status" };
+        const char *row1[]     = { "CLFS driver enum",    "clfs.sys",     "Pending" };
+        const char *row2[]     = { "BLF file scan",       "System-wide",  "Pending" };
+        const char *row3[]     = { "Vuln pattern scan",   "7 patterns",   "Pending" };
+        const char *row4[]     = { "CVE database",        "10 CVEs",      "Pending" };
+
+        print_header("CLFS ZERO-DAY PATTERN SCANNER");
+
+        print_status("Module", "clfs_auditor (zero-day hunting)", STATUS_INFO);
+        print_status("Implementation", "Skeleton ready", STATUS_PARTIAL);
+
+        print_table_header(tbl_cols, 3);
+        print_table_row(row1, 3);
+        print_table_row(row2, 3);
+        print_table_row(row3, 3);
+        print_table_row(row4, 3);
+
+        printf("\n");
+
+        print_finding("INFO", "CLFS Auditor module not linked",
+                      "Rebuild with VTLZERO_FULL_BUILD defined to "
+                      "enable the CLFS auditor. The module scans for "
+                      ".blf log files, parses CLFS binary format, "
+                      "and checks for 7 known vulnerability patterns "
+                      "from the most productive Windows kernel zero-day "
+                      "source (7+ in-the-wild exploits 2022-2026).");
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
  * cmd_assess - Full security posture assessment with scoring
  *
  * Flagship command. Runs the comprehensive security posture
@@ -906,7 +956,7 @@ static int cmd_assess(void)
 #else
     {
         int warnings = 0;
-        int total_phases = 11;
+        int total_phases = 12;
 
         print_header("FULL SECURITY POSTURE ASSESSMENT");
         print_progress("Running comprehensive assessment across all modules");
@@ -957,9 +1007,13 @@ static int cmd_assess(void)
                 cmd_enclave_audit, 11, total_phases) != 0)
             warnings++;
 
+        if (run_timed_module("CLFS Auditor",
+                cmd_clfs_audit, 12, total_phases) != 0)
+            warnings++;
+
         /* Summary (skeleton mode: no scoring engine) */
         print_header("ASSESSMENT SUMMARY");
-        print_status("Modules executed", "11 / 11", STATUS_INFO);
+        print_status("Modules executed", "12 / 12", STATUS_INFO);
         print_status("Scoring engine", "Not linked (skeleton mode)",
                      STATUS_PARTIAL);
         print_status("Assessment result",
@@ -995,10 +1049,10 @@ static int cmd_assess(void)
 static int cmd_all(void)
 {
     int warnings = 0;
-    int total_phases = 11;
+    int total_phases = 12;
 
     print_header("SEQUENTIAL MODULE EXECUTION");
-    print_progress("Running all 11 assessment modules");
+    print_progress("Running all 12 assessment modules");
     printf("\n");
 
     /*
@@ -1051,13 +1105,17 @@ static int cmd_all(void)
             cmd_enclave_audit, 11, total_phases) != 0)
         warnings++;
 
+    if (run_timed_module("CLFS Auditor",
+            cmd_clfs_audit, 12, total_phases) != 0)
+        warnings++;
+
     /* Summary */
     print_header("EXECUTION SUMMARY");
     {
         char count_buf[32];
         _snprintf(count_buf, sizeof(count_buf), "%d / %d",
                   total_phases - warnings, total_phases);
-        print_status("Modules executed", "11 / 11", STATUS_INFO);
+        print_status("Modules executed", "12 / 12", STATUS_INFO);
         print_status("Completed cleanly", count_buf,
                      warnings == 0 ? STATUS_SECURE : STATUS_PARTIAL);
     }
