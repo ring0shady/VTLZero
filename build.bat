@@ -34,6 +34,7 @@ set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\enclave.c %SRCDIR%\downgrade.c %SR
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\securekernel.c %SRCDIR%\trustlet.c %SRCDIR%\assess.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\sscn_auditor.c %SRCDIR%\enclave_auditor.c"
 set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\clfs_parser.c %SRCDIR%\clfs_auditor.c"
+set "MODULE_SOURCES=%MODULE_SOURCES% %SRCDIR%\patchdiff.c"
 
 REM Full set
 set "ALL_SOURCES=%CORE_SOURCES% %MODULE_SOURCES%"

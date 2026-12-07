@@ -61,7 +61,12 @@
 #include "sscn_auditor.h"
 #include "enclave_auditor.h"
 #include "clfs_auditor.h"
+#include "patchdiff.h"
 #endif
+
+/* Global argc/argv for modules that need subcommand args (patchdiff) */
+static int    g_argc = 0;
+static char **g_argv = NULL;
 
 /* ----------------------------------------------------------------
  * Forward declarations for command handlers.
@@ -87,6 +92,7 @@ static int cmd_trustlet(void);
 static int cmd_sscn_audit(void);
 static int cmd_enclave_audit(void);
 static int cmd_clfs_audit(void);
+static int cmd_patchdiff(void);
 
 /* Meta-commands */
 static int cmd_assess(void);
@@ -162,6 +168,7 @@ static void print_usage(void)
     printf("  sscn_audit     SSCN vulnerability pattern auditor\n");
     printf("  enclave_audit  Deep enclave DLL vulnerability auditor\n");
     printf("  clfs_audit     CLFS log file zero-day pattern scanner\n");
+    printf("  patchdiff      Patch Tuesday binary diffing pipeline\n");
     printf("\n");
 
     printf("Assessment Commands:\n");
@@ -220,6 +227,7 @@ static const Command s_commands[] = {
     { "sscn_audit",    cmd_sscn_audit,    "SSCN vulnerability pattern auditor"     },
     { "enclave_audit", cmd_enclave_audit, "Deep enclave DLL vulnerability auditor" },
     { "clfs_audit",    cmd_clfs_audit,    "CLFS log file zero-day pattern scanner" },
+    { "patchdiff",     cmd_patchdiff,     "Patch Tuesday binary diffing pipeline"  },
 
     /* Assessment */
     { "assess",       cmd_assess,       "Full security posture assessment"          },
@@ -299,6 +307,10 @@ int main(int argc, char *argv[])
     LARGE_INTEGER   freq, t_start, t_end;
     double          elapsed_ms;
     int             result = 0;
+
+    /* Store argc/argv globally for modules that need subcommands */
+    g_argc = argc;
+    g_argv = argv;
 
     /* Parse command-line arguments (sets g_no_color, g_json_mode) */
     args = parse_args(argc, argv);
@@ -885,6 +897,50 @@ static int cmd_enclave_audit(void)
                       "risk, matches against 6 vulnerability patterns, "
                       "hunts for old BYOVE-viable versions, and generates "
                       "research priority rankings.");
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
+ * cmd_patchdiff - Patch Tuesday binary diffing pipeline
+ *
+ * Analyzes Windows binary changes between builds to identify
+ * security-relevant patches and variant hunting opportunities.
+ * Supports subcommands: --snapshot, --diff, --history.
+ * ---------------------------------------------------------------- */
+static int cmd_patchdiff(void)
+{
+#ifdef VTLZERO_FULL_BUILD
+    vtlzero_patchdiff(g_argc, g_argv);
+    return 0;
+#else
+    {
+        const char *tbl_cols[] = { "Analysis", "Target", "Status" };
+        const char *row1[]     = { "Binary inventory",   "24 binaries",  "Pending" };
+        const char *row2[]     = { "Change detection",   "Cross-build",  "Pending" };
+        const char *row3[]     = { "SSCN delta",         "securekernel", "Pending" };
+        const char *row4[]     = { "CVE cross-ref",      "30 CVEs",      "Pending" };
+
+        print_header("PATCH TUESDAY BINARY DIFFING");
+
+        print_status("Module", "patchdiff (binary diffing)", STATUS_INFO);
+        print_status("Implementation", "Skeleton ready", STATUS_PARTIAL);
+
+        print_table_header(tbl_cols, 3);
+        print_table_row(row1, 3);
+        print_table_row(row2, 3);
+        print_table_row(row3, 3);
+        print_table_row(row4, 3);
+
+        printf("\n");
+
+        print_finding("INFO", "Patch diffing module not linked",
+                      "Rebuild with VTLZERO_FULL_BUILD to enable. "
+                      "Takes snapshots of VBS/kernel binary versions, "
+                      "detects changes after Windows Updates, identifies "
+                      "security-relevant patches, tracks SSCN dispatch "
+                      "table changes, and cross-references 30 CVEs.");
     }
     return 0;
 #endif
