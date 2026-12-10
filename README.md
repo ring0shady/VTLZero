@@ -99,7 +99,7 @@ The `all` command runs every module sequentially for raw output collection. The 
 
 ```bash
 # Clone the repository
-git clone https://github.com/hayman-eng/VTLZero.git
+git clone https://github.com/ring0shady/VTLZero.git
 cd VTLZero
 
 # Build (requires MSVC Build Tools or Visual Studio 2022)
